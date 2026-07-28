@@ -1,0 +1,4 @@
+2026/06/26 14:02:11 [error] 31337#0: *42 upstream timed out (110: Connection timed out)
+while reading response header from upstream, client: 10.0.0.7, server: api.internal,
+request: "GET /v2/reports HTTP/1.1", upstream: "http://127.0.0.1:8080/v2/reports"
+nginx 502 bad gateway

@@ -1,0 +1,291 @@
+﻿HINDSIGHT — Product & Technical Documentation
+Version 0.2 · Planning document · July 2026
+
+
+________________
+
+
+1. Product Overview
+One sentence
+HINDSIGHT is a local, privacy-first daemon that instantly finds any screenshot, download, or saved document on your machine by what was inside it — not what it was named.
+The core problem
+Everyone accumulates a graveyard of files they deliberately saved but can never find again: screenshots named Screenshot 2026-07-04 at 9.12.41 AM.png, downloads named invoice(3).pdf, receipts, charts, memes, confirmation emails saved as PDFs. The information is on the disk; the retrieval path is broken, because:
+
+
+* OS search matches filenames and some file text, not image content. A screenshot of a WiFi password, a chart, or a Slack thread is invisible to Spotlight/Windows Search because its filename is a timestamp and its content is pixels.
+* Search is keyword-only. Even where OS search indexes text, "that chart about housing prices" fails if the word "chart" never appears in the file. Humans remember meaning, not exact strings.
+* The tools that do solve this are unacceptable. Rewind/Limitless-style tools record your entire screen continuously — invasive, Mac-only, subscription-priced, and a privacy model many people reject outright. Windows Recall triggered a public backlash for the same reason.
+
+
+The empty middle ground: index only what the user deliberately saved, entirely on-device, searchable by meaning, on every desktop OS, for free. That middle ground is HINDSIGHT.
+Primary users — specifically
+1. The screenshot-driven office worker. An HR coordinator, project manager, or ops person whose workflow is "screenshot it, deal with it later": Slack threads, policy pages, flight confirmations, expense receipts. They lose 5–15 minutes a day scrolling thumbnails. They are not developers — they will never edit a config file — and they are the loudest evangelists when a tool works.
+2. The developer/power user with a 4,000-file Downloads folder. Saves diagrams, PDFs of papers, config screenshots, error screenshots to paste into tickets. Technically sophisticated, discovers tools on Hacker News and r/selfhosted, installs from a binary without fear, and writes the blog posts that spread the tool.
+3. The privacy-conscious refugee from cloud search. Actively avoids Google Photos search, refuses Recall-style recording, self-hosts where possible. For them, "local-only, open-source, indexes only chosen folders" is not a feature list — it is the reason they install.
+
+
+The v1 wedge audience is #2 (they can be reached with one Show HN post and tolerate rough edges); #1 is the growth audience once install is one double-click; #3 is the community that carries the project between launches.
+
+
+________________
+
+
+2. Real Use Cases
+Ananya, closing on an apartment. Her mortgage broker asks for the pre-approval letter the bank emailed "sometime in May." It's a PDF somewhere in ~300 files with names like document(7).pdf. She hits the global hotkey, types loan pre-approval, and the PDF is the first result — matched on OCR'd body text. She drags it from the result list directly into her email reply. Elapsed time: 8 seconds. Previous method: 10 minutes of opening PDFs one by one, usually ending in "can you resend it?"
+
+
+Marcus, mid-standup. A teammate asks about the weird nginx error from two weeks ago. Marcus screenshotted it at the time and pasted it in Slack — but Slack's search is failing him and he can't remember the exact error text. He types nginx 502 upstream into HINDSIGHT; three screenshots appear, sorted by date. He finds the one from the right day, and the OCR'd text in the preview lets him copy the exact error string into the ticket without even opening the image.
+
+
+Priya, expense-report day. Company policy: submit receipts monthly. Priya's receipts are a mix of email-PDF downloads and photos-of-paper screenshots scattered across Desktop and Downloads. She searches receipt filtered to "last 30 days," gets 14 hits, shift-selects them in the results list, and drags the batch into the expense portal. What used to be the most procrastinated hour of her month is now four minutes.
+
+
+Tomás, helping his mother over the phone. "What was our router password again? You sent me a picture of the sticker last year." Tomás types router password sticker — semantic search matches the photo of the router's underside even though no file text says "router." He reads the password off the preview panel without opening anything. This is the use case that makes non-technical family members ask, "what is that program?"
+
+
+________________
+
+
+3. Features
+Core features (v1 — the tool is not useful without these)
+1. Watched-folder indexing. User picks folders (defaults: Screenshots, Downloads, Desktop, Documents). New and existing files are indexed automatically; deletions and renames are tracked. Nothing outside chosen folders is ever touched.
+2. Content extraction for the formats that matter. OCR for images (PNG/JPG/WebP/HEIC), text extraction for PDFs (with OCR fallback for scanned PDFs), plain text/Markdown/CSV read directly, filename + metadata for everything else. v1 deliberately supports these formats only — they cover >90% of the graveyard.
+3. Hybrid search: keyword + semantic, fused. Full-text (BM25) search over extracted text and filenames, plus embedding-based semantic search, merged with reciprocal-rank fusion so exact strings and fuzzy meaning both work. WPA2-PSK and wifi password picture both find the router sticker.
+4. Global hotkey → instant search palette. A Spotlight-style floating search bar summoned from anywhere. Results render as they type (<100 ms perceived), each with a thumbnail, extracted-text snippet with hit highlighting, and file path.
+5. Act on results without leaving the palette. Open the file, reveal it in Finder/Explorer, copy the file, copy its extracted text, or drag it directly into another application. Retrieval is only half the job; the other half is using the thing found.
+6. Filters that match how people remember. Time ("last week," "in May"), source folder, and file type ("screenshots only") — because people remember when and what kind far more often than any keyword.
+7. A trustworthy indexing status view. How many files indexed, what's queued, what failed and why, per-folder pause. Trust in a search tool comes from knowing what it has and hasn't seen.
+8. 100 % local operation, verifiable. No network calls in the core product, ever. The absence of network activity is an auditable claim (open source + a documented --no-network guarantee) and the product's central promise.
+Nice-to-have (post-v1, once real users exist)
+* Ask-your-files answers. Optional local LLM layer: "what was the total on the March invoice?" answered with the source file cited. Strictly optional download, never default.
+* Clipboard-image capture. Index images copied to clipboard (opt-in) — catches the screenshot-paste-into-Slack flow that never touches disk.
+* Browser-download annotation. A tiny extension that records the source URL of each download as searchable metadata ("that PDF from the electricity company's site").
+* Smart collections. Saved searches as live folders: "All receipts," "All screenshots with error text."
+* On-device visual similarity. "More like this" for images (find the other photos of the whiteboard).
+* Encrypted index option for shared machines.
+* Windows polish pass (v1 targets macOS + Linux; see §7).
+Explicitly out of scope — never
+* Continuous screen recording or keystroke capture. HINDSIGHT indexes files the user chose to save. The moment it records ambient activity, it becomes the thing whose backlash created its market.
+* Cloud sync, cloud processing, accounts, telemetry. No servers. Not even "anonymous usage stats" by default.
+* Full-disk indexing. Watched folders only. Competing with Spotlight across the whole disk is a different, worse product.
+* File management/organizing/renaming/deduplication. HINDSIGHT finds; it does not reorganize your life. Tools that move users' files get uninstalled the first time they guess wrong.
+* Mobile apps. The graveyard lives on desktops. (A future companion viewer is conceivable; it is not this product.)
+* Email/Slack/Notion indexing. Those live in other apps' databases. Scope is the filesystem.
+
+
+________________
+
+
+4. User Flow
+First run → first successful search (the happy path, narrated)
+1. User downloads a single file (hindsight.dmg / hindsight_linux_amd64.tar.gz), opens it, launches the app. No installer wizard, no dependencies.
+2. A small onboarding window appears — one screen, three elements: a headline ("Find anything you've ever saved. Everything stays on this computer."), a checklist of suggested folders with Screenshots / Downloads / Desktop pre-checked and disk-usage estimates next to each, and one button: Start indexing.
+3. User clicks Start indexing. The window switches to a live progress view: "Indexing 2,741 files… 312 done," with a visible stream of thumbnails flying past — deliberate theater that doubles as proof the tool sees their files. A note reads: "You can search right now — results improve as indexing completes."
+4. Within ~10 seconds a prompt appears: "Try it: press ⌥Space and type something you remember about any file." The app registers the global hotkey and minimizes to the system tray.
+5. User presses ⌥Space. A centered floating palette appears over whatever they were doing. They type wifi password.
+6. Results populate as they type: a screenshot of a router sticker (thumbnail + highlighted OCR snippet Network: HomeNet_5G  Pass: ...), an old PDF from an ISP. Arrow keys move selection; the right-hand preview pane shows the full image with extracted text below it.
+7. User hits Enter → the file opens in the default viewer. (Or ⌘Enter → reveal in Finder; ⌘C → copy file; ⌘⇧C → copy extracted text; or they simply drag the result row into a Slack window.)
+8. Palette dismisses on Esc or focus loss. Indexing continues in the background at throttled priority. The tool is now invisible until the next hotkey press — which is the correct amount of presence for a utility.
+
+
+Time from download to first successful search: under 3 minutes. This number is a product requirement, not an aspiration.
+The most common failure path: "I searched and it wasn't there"
+This is the moment that decides whether the user trusts the tool or uninstalls it, so it is designed, not left to chance:
+
+
+1. User searches parking permit; zero (or only irrelevant) results.
+2. The empty state never says just "No results." It says: "No matches in your 2,741 indexed files." and offers three escape hatches: (a) "312 files are still being indexed — view queue," (b) "Searching folders: Screenshots, Downloads, Desktop — add another folder?", (c) "Try broader words — HINDSIGHT also matches meaning, e.g. car permit document."
+3. If the file lives in an unwatched folder (the most common real cause), the user clicks "add another folder," picks Documents, and watches it index with a progress count. Their retry succeeds, and the failure has taught them the mental model (watched folders) instead of breaking trust.
+4. If the file was indexed but OCR missed the term (blurry image), the file may still surface via the semantic match or the time filter ("last month" + "images"). Browsing by time-plus-type is the designed fallback when text fails — because it mirrors how people actually remember ("it was a screenshot, it was recent").
+5. Every failure state links to the status view, so "why can't it find X" is always answerable by the user in one click, without filing an issue.
+
+
+Secondary edge cases handled in v1: file deleted after indexing (result shows a "moved or deleted" badge and offers to clear it); enormous PDF (indexing chunked with a per-file timeout; timeout files listed in status as "partially indexed"); folder on a disconnected external drive (results shown grayed with "drive not connected"); two monitors/HiDPI palette positioning; hotkey conflict (detected at registration, prompts for an alternative).
+
+
+________________
+
+
+5. Tech Stack
+Layer
+	Technology
+	Why this over alternatives
+	Language
+	Go 1.24+
+	Single static-ish binary per OS, tiny resident footprint for an always-on daemon, goroutine pipelines for concurrent extraction, first-class cross-compilation. Rust would work but doubles solo dev time; Electron/Node fails the "idle at ~50 MB, not 400 MB" bar.
+	File watching
+	fsnotify + periodic reconciliation scan
+	fsnotify is the mature cross-platform inotify/FSEvents/ReadDirectoryChanges wrapper. Events get missed in bursts on every OS, so a low-priority rescan diff is the correctness backstop — watch for speed, scan for truth.
+	OCR
+	macOS: Apple Vision framework via a small CGO/objc bridge. Linux/Windows: Tesseract via gosseract (CGO)
+	Vision is dramatically better than Tesseract on screenshots (UI fonts, dark mode) and ships with the OS — zero model download. Tesseract everywhere else: mature, packageable, good-enough on clean screenshots. Platform-best beats uniform-mediocre for the product's core quality metric.
+	PDF text extraction
+	pdftotext (poppler) bundled, with pure-Go fallback (dslipak/pdf); OCR fallback for image-only PDFs
+	Poppler's text extraction quality is unmatched, and battling PDF edge cases in pure Go is a project in itself. Scanned PDFs route to the OCR path automatically.
+	Full-text index
+	Bleve v2
+	Embedded, pure-Go BM25 index with highlighting, faceting (type/date filters), and incremental updates. SQLite FTS5 is the lighter alternative; Bleve's analyzers and faceting earn their weight here.
+	Embeddings model
+	all-MiniLM-L6-v2 (ONNX, ~90 MB) via onnxruntime-go (CGO)
+	Small enough to bundle or auto-download once, fast on CPU (~1 ms/sentence, batchable), quality plenty for file snippets. llama.cpp-class models are overkill for embedding-only duty.
+	Vector search
+	chromem-go (embedded, pure Go)
+	Zero-dependency in-process vector store; brute-force cosine over ≤100k vectors is single-digit milliseconds, which covers the realistic corpus. Swap to an HNSW library only if profiling ever demands it — don't pre-buy that complexity.
+	Metadata store
+	SQLite via modernc.org/sqlite (pure Go, no CGO)
+	File table, extraction status, queue state, settings — all relational. The pure-Go driver keeps the CGO surface limited to the two places that earn it (OCR, ONNX).
+	Result ranking
+	Reciprocal Rank Fusion (own code, ~30 lines) + recency & type boosts
+	RRF is ~30 lines, tunable, and explainable. A learned ranker is premature until real query logs exist (locally, opt-in).
+	UI: palette + tray
+	Native tray via fyne.io/systray; global hotkey via golang.design/x/hotkey; palette + settings as an embedded webview window (borderless, always-on-top) served from the daemon
+	The palette is the product's face — web tech inside a native shell gives fast iteration on UX while the daemon stays pure Go. Wails v2 is the fallback if the borderless always-on-top window fights back on any OS. Full Electron is disqualified by footprint; fully native UI (three toolkits) by the solo timeline.
+	IPC
+	Unix socket / named pipe, JSON-RPC
+	Daemon and UI are one process in v1, but the boundary is kept clean so a CLI (hindsight search "...") is nearly free — and the CLI is the power-user adoption hook.
+	Packaging
+	goreleaser; signed .dmg (macOS), .tar.gz + .deb/.rpm + AUR (Linux), Homebrew tap
+	One-command releases for every platform from CI. The Homebrew tap and AUR are where the wedge audience actually installs from.
+	
+
+CGO appears in exactly three leaf dependencies (Vision bridge, Tesseract, ONNX runtime), each isolated behind a build-tagged interface with a pure-Go "filename-only indexing" degradation path — so a broken native dependency degrades quality, never kills the build or the app.
+
+
+________________
+
+
+6. Architecture
+High-level design
+One process, four subsystems:
+
+
+Subsystem
+	Role
+	Key components
+	Watcher / Scanner
+	Detects work
+	fsnotify event listeners on watched folders, plus a low-priority periodic reconciliation scan that diffs disk state against the index (the correctness backstop for missed events)
+	Ingest pipeline
+	Does work
+	A persistent SQLite-backed queue feeding a bounded goroutine worker pool, with per-file-type extractors (OCR / PDF / plain text) and per-file timeouts
+	Index / Store
+	Remembers work
+	Bleve (BM25 full-text), chromem-go (vectors), SQLite (file metadata, extraction status, queue state), thumbnail cache on disk
+	Query engine + UI
+	Serves the payoff
+	Fan-out query execution (BM25 ∥ vector) fused with RRF, feeding the hotkey palette, the tray app, and the CLI over a local JSON-RPC socket
+	
+
+Connection shape: the Watcher feeds paths into the Ingest Queue; extraction workers fan out from the queue and write results to the Index/Store in a single transaction per file; the Query engine reads from the same stores and serves the palette and CLI. The queue is persisted in SQLite so a laptop sleep, crash, or quit mid-index resumes exactly where it left off — non-negotiable for trust.
+Data flow, end to end
+Indexing: fsnotify event (or rescan diff) → debounce window (editors write files 3× in a second) → stat + content hash → skip if hash unchanged (dedupe: renamed/moved files re-link, not re-extract) → enqueue → a worker claims it by type → extractor produces text + metadata + thumbnail → text chunked (~500 tokens, overlapping) → chunks embedded in batches on the ONNX session → single transaction writes Bleve doc, vectors, SQLite row, thumbnail file → status view updates. Per-file timeout and error capture mean one pathological PDF costs one queue slot, never the pipeline.
+
+
+Search: keystroke → 40 ms debounce → query fans out concurrently to Bleve (BM25 over text+filename, with highlight spans) and chromem (query embedded once per keystroke burst, cosine top-k) → RRF fusion → recency/type/filter boosts → top 50 hydrated with thumbnails and snippets → rendered. Budget: < 100 ms p95 on a 50k-file corpus; both branches are independently fast, and they run in parallel goroutines, so the budget holds with margin.
+Where Go's strengths are actually load-bearing
+* Bounded worker-pool concurrency: initial index of 5,000 files is embarrassingly parallel across OCR/PDF workers (channels + semaphore per resource: OCR is CPU-bound → NumCPU−1 workers; embedding batches serialize on one ONNX session). A cold-start index that takes 20 minutes single-threaded takes 4–5 minutes here, and the first-run experience is the first impression.
+* Idle footprint: the resident daemon between searches is fsnotify watches + a parked queue — a few goroutines, target < 60 MB RSS with the ONNX session lazily loaded/unloaded. This is the difference between "utility I forget is running" and "why is my fan on."
+* Backpressure and throttling as language primitives: on battery or user-active signals, the pipeline drops to a single low-priority worker via a context + weighted semaphore — a few lines, not an architecture.
+* Single-binary cross-compilation: three OS targets from one CI run via goreleaser; the CGO leaves are the only per-platform build complexity, and they're isolated.
+External services, APIs, models
+None at runtime — by design and as a guarantee. The only network operation the product ever performs is the optional first-run download of the embedding model (~90 MB) from a pinned, checksummed GitHub release URL, with a fully offline "bundle included" build offered for the audience that wants zero network events. No accounts, no telemetry, no cloud OCR, no exceptions.
+
+
+________________
+
+
+7. Platform & Devices
+What it runs on: a desktop daemon + tray app + hotkey palette, on macOS (Apple Silicon + Intel) and Linux (X11/Wayland) for v1, with Windows in the first post-launch milestone. Plus a CLI (hindsight search "...", hindsight status) sharing the daemon from day one.
+
+
+Why these and not others:
+
+
+* The file graveyard lives on desktops — screenshots and downloads are desktop behaviors. A mobile app would index a filesystem the OS mostly hides; a web app cannot touch the filesystem at all and would betray the local-only promise; a browser extension can't see the disk.
+* macOS first because it's where the wedge audience (HN/indie/dev) disproportionately is, where screenshot culture is strongest, and where Apple Vision gives the best OCR in the industry for free.
+* Linux at launch because r/selfhosted and the privacy community are the evangelist base, and Go makes the port nearly free.
+* Windows fast-follow, not launch: it's the biggest market and the most fiddly (hotkey/tray/webview quirks, Defender false positives on unsigned Go binaries, code-signing cert logistics). Shipping it three weeks late and solid beats shipping it day-one and flaky — a bad first Windows build generates the exact "it doesn't work" thread that kills launches.
+* The CLI ships in v1 deliberately: it costs almost nothing over the IPC boundary, and it converts the power-user audience (fzf/ripgrep culture) who will script it, alias it, and blog about it.
+
+
+Platform-specific constraints to plan for:
+
+
+Platform
+	Constraints and considerations
+	macOS
+	Screen Recording permission is not needed (a talking point); Full Disk Access may be prompted for some folders. Notarization and signing required (~$99/yr Apple developer account). The Vision OCR bridge is a small Objective-C shim behind a build tag.
+	Linux
+	Wayland global hotkeys are compositor-dependent — provide a D-Bus activation fallback and document it. Package via tarball + Homebrew-on-Linux + AUR first, .deb/.rpm second.
+	Windows (post-launch)
+	SmartScreen/Defender reputation requires code signing plus time. ReadDirectoryChangesW semantics differ enough from inotify/FSEvents to need their own watcher test suite. Tray/hotkey/webview quirks budgeted as a dedicated milestone, not a port afterthought.
+	
+
+________________
+
+
+8. Build Plan
+Each phase ends with something a real person can use. Total: ~8 weeks to public launch.
+
+
+Phase
+	What gets built
+	What a user can do at the end
+	0 — The Spike (week 1)
+	Throwaway CLI: index one folder of ~200 real screenshots — OCR (Vision on your Mac) + MiniLM embeddings + brute-force hybrid search. No daemon, no UI, no watching. Goal: answer the ONLY existential question — does retrieval feel magical on real messy files?
+	You (the only user) run spike index ~/Screenshots && spike search "wifi password" on your own mess and feel whether the magic is real. GO/NO-GO gate: ≥8 of your 10 real-memory searches succeed.
+	1 — The Engine (weeks 2–3)
+	Real daemon: fsnotify watching + reconciliation scan, persistent SQLite queue, worker pool, Bleve + chromem + SQLite store, dedupe by hash, per-file timeouts, crash-resume. CLI: index / search / status / add-folder. macOS only.
+	A terminal user indexes their actual Screenshots + Downloads, leaves the daemon running, and uses hindsight search daily. Dogfooding starts HERE and never stops.
+	2 — The Face (weeks 4–5)
+	Tray app, global hotkey, palette window (embedded webview): as-you-type results, thumbnails, snippet highlighting, preview pane, open/reveal/copy/drag actions, time + type filters, onboarding screen, status view, the designed empty state.
+	A non-terminal user can do the full §4 happy path: hotkey → type memory → find file → drag it into Slack. This is the first version you put in a friend's hands.
+	3 — The Hardening (week 6)
+	10 friendly beta users on macOS + the Linux port. Battery/active-use throttling, PDF pipeline (poppler + scanned-PDF OCR routing), HEIC support, hotkey-conflict handling, external-drive edge cases, signed + notarized .dmg, goreleaser pipeline, Homebrew tap.
+	A stranger can download one file and reach a successful first search in <3 minutes without help — measured, not assumed, on beta users you watch over screen-share.
+	4 — The Launch (weeks 7–8)
+	Landing page (one GIF, one download button, one privacy promise), README with the demo GIF, docs for the empty-state mental model, Show HN + r/selfhosted + Lobsters posts, issue templates, a public roadmap gist (Windows next, ask-your-files later).
+	Anyone on macOS/Linux installs from HN/Reddit and self-serves. You spend the week in comment threads and issue triage — which is the actual launch work.
+	5+ — Post-launch (ongoing)
+	Windows build, clipboard capture, smart collections, optional local Q&A layer — sequenced by what real users actually ask for, not by this document.
+	Growth-audience users (#1 in §1) arrive via word of mouth; the roadmap is now negotiated with them.
+	
+
+The single most important row above is Phase 0's GO/NO-GO gate. Retrieval quality on real messy files is the only assumption that can kill the project; everything else is known-buildable plumbing. One week buys certainty before eight weeks are committed.
+
+
+________________
+
+
+9. Path to Real Users
+Discovery. Three channels, in launch order: (1) Show HN — the wedge audience lives there, and "local, open-source, finds screenshots by meaning, never phones home" is precision-engineered for that crowd's current mood (Recall backlash, local-AI enthusiasm, subscription fatigue); (2) r/selfhosted, r/DataHoarder, r/macapps, r/privacy — staggered over the following two weeks, each post written natively for that community, not cross-posted spam; (3) the recurring long tail — every "how do I find old screenshots" and "Rewind alternative that doesn't record everything?" thread forever after, where a genuine answer with a link is help, not marketing. Product Hunt is a nice-to-have badge, not a channel — the research is unambiguous that focused communities convert and PH traffic bounces.
+
+
+What makes them try it. One asset carries the whole launch: a 15-second GIF — hotkey pressed over a messy desktop, chart about housing prices typed, an anonymous screenshot appearing, dragged into a chat window. It must sit at the top of the README, the landing page, and the launch post. Below it, exactly three trust signals: local-only (verifiable, open source) · one binary, no accounts · indexes only folders you choose. The download-to-magic time of <3 minutes is what converts the click into an install; every extra onboarding step measurably bleeds users.
+
+
+What makes them come back. Nothing "engaging" — the opposite. HINDSIGHT wins by being reflexive: the hotkey has to become muscle memory the way ⌘Space did. That happens through three properties, all engineering: it's always already running (footprint small enough to never get quit), it's always instant (<100 ms), and it never lies (the status view means a miss is always explainable). Retention for a utility is reliability compounding into habit; the moment it finds the mortgage letter or the router password under time pressure, it's installed for life — and mentioned to a colleague that afternoon.
+
+
+The compounding loop. Users #2 (devs) blog and post; their demos recruit users #1 (office workers), who can't blog but tell people out loud; users #3 (privacy community) defend and recommend it in every thread where Recall-style tools get criticized — which is free, recurring, high-intent distribution the incumbents fund with every misstep.
+
+
+________________
+
+
+10. Risks & Honest Challenges
+Biggest technical challenge: retrieval quality on genuinely messy real-world files. Blurry photos of paper, dark-mode screenshots, dense UI text, 40-page scanned PDFs — if OCR misses the WiFi password twice, the user's trust in search itself dies, and unlike a crash, a quality failure is silent. Mitigations are structural: use the best OCR per platform (Vision on macOS is a genuine step-change over Tesseract); make hybrid search cover for text misses (semantic + time/type browsing as designed fallbacks); build a private benchmark of ~300 of your own real files with 30 real-memory queries in Phase 0 and treat its score as the product's north-star metric forever; and let the empty state teach rather than stonewall. This is also why Phase 0 exists: this risk gets retired or the project stops, in week one, for the price of a spike.
+
+
+Biggest product/adoption risk: platform-native competition. Microsoft Recall and Apple's advancing on-device search aim at adjacent territory with distribution you can't match. The honest position: they will get better, and HINDSIGHT survives in the gap they structurally won't fill — cross-platform (each covers only its own OS), open and auditable (their privacy claims are take-our-word; yours is grep the source), deliberately scoped (files-you-chose-to-save vs. record-everything — the backlash against the latter is permanent marketing for the former), and filesystem-native actions (drag the result into Slack; OS assistants summarize, they don't hand you the file). If Apple ships perfect screenshot search tomorrow, the Linux/Windows/privacy audience remains — smaller, but exactly the audience that sustains open-source tools for a decade.
+
+
+Most likely stall — and the prevention. Not competition, not tech: the solo-project quality swamp between Phase 2 and launch. The engine will work in week 3 and feel "basically done"; the next four weeks of edge cases (HEIC, Wayland hotkeys, sleeping laptops, external drives, notarization) is where solo projects silently die, because none of it is fun and all of it is what separates "works on my machine" from "survives a stranger's machine." Prevention is mechanical, so commit to it now: (1) dogfood from Phase 1, every day, with no fallback tool — your own daily misses become the bug tracker; (2) put it in 10 strangers' hands in week 6, watch three of them over screen-share, and fix what they hit, not what you fear; (3) launch on a public date announced in advance — a Show HN promised to a beta group is the forcing function that beats perfectionism; (4) cut, don't slip — Windows, clipboard capture, and Q&A are all post-launch precisely so that nothing on the critical path is optional. The v1 that ships with three formats and two platforms beats the v1.5 that never ships, every single time.
+
+
+________________
+
+
+
+
+Next document to write when Phase 0 passes: the retrieval-quality benchmark spec (file corpus, query set, scoring) and the Phase 1 module-by-module task breakdown.

@@ -1,0 +1,5 @@
+Explain what this problem is and help me fix it: case-insensitive import collision:
+"github.com/hindsight-app/hindsight/internal/stores/sqlitestore" and
+"github.com/hindsight-app/hindsight/internal/stores/sqliteStore"
+[sqliteStore.go#L0-0](fileLineRange;
+file:///Users/Aditya/Documents/Code/personal/hindsight/internal/stores/sqlitestore/sqliteStore.go#L0-0)

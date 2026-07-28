@@ -1,0 +1,58 @@
+version: 2
+project_name: hindsight
+
+# The daemon needs CGO on macOS (Apple Vision bridge) and Linux (Tesseract,
+# ONNX runtime); each OS therefore builds on its own native runner. The CLI is
+# pure Go everywhere.
+builds:
+  - id: hindsightd-darwin
+    main: ./cmd/hindsightd
+    binary: hindsightd
+    goos: [darwin]
+    goarch: [amd64, arm64]
+    env: [CGO_ENABLED=1]
+  - id: hindsightd-linux
+    main: ./cmd/hindsightd
+    binary: hindsightd
+    goos: [linux]
+    goarch: [amd64, arm64]
+    env: [CGO_ENABLED=1]
+  - id: hindsight-cli
+    main: ./cmd/hindsight
+    binary: hindsight
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    env: [CGO_ENABLED=0]
+
+archives:
+  - id: bundles
+    ids: [hindsightd-darwin, hindsightd-linux, hindsight-cli]
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - LICENSE*
+
+checksum:
+  name_template: checksums.txt
+
+brews:
+  - name: hindsight
+    repository:
+      owner: hindsight-app
+      name: homebrew-tap
+    homepage: https://github.com/hindsight-app/hindsight
+    description: Local, privacy-first search for everything you've ever saved
+    license: MIT
+
+# macOS signing + notarization run in CI with the Developer ID certificate:
+#   codesign --sign "$APPLE_DEVELOPER_ID" --options runtime dist/hindsightd
+#   xcrun notarytool submit ... --wait
+# (kept out of this file so unsigned local snapshots still build)
+
+release:
+  draft: true
+  prerelease: auto
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-dev"

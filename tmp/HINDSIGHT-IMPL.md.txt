@@ -1,0 +1,2327 @@
+﻿HINDSIGHT — Architecture & Implementation Document
+Self-contained build specification, revision 5. An AI coding agent (Cursor, Claude Code, Windsurf) or a developer must be able to implement this system from this document alone, with zero clarifying questions. Where the document is silent, follow the Agent Rules in Section 12 — never invent new architecture.
+
+
+Scope note (read first). HINDSIGHT is not a web application. It is a local, single-user, privacy-first Go daemon plus CLI. Web-app concepts map as follows and are used consistently throughout: routes → JSON-RPC methods on a local Unix socket; controllers → handlers package; auth → filesystem permissions on the socket (no accounts, ever); ORM → hand-written SQL in repositories over database/sql; deployment → signed single-binary releases. There is no network server, no HTTP port, no cloud dependency in this system.
+
+
+________________
+
+
+1. Project Overview
+One sentence. HINDSIGHT is a local, privacy-first daemon that instantly finds any screenshot, download, or saved document on the user's machine by what was inside it — not what it was named.
+
+
+Core problem. Users accumulate thousands of deliberately saved files with meaningless names (Screenshot 2026-07-04 at 9.12.41.png, invoice(3).pdf). OS search matches filenames, not image content, and is keyword-only — while humans remember meaning ("that chart about housing prices"). Screen-recording tools solve it invasively: they capture everything, run on one platform, and charge subscriptions. HINDSIGHT indexes only files the user chose to save, entirely on-device, searchable by both keywords and meaning.
+
+
+Primary users and main use case. (1) Screenshot-driven office workers who "screenshot it, deal with it later"; (2) developers/power users with 4,000-file Downloads folders; (3) privacy-conscious users who reject cloud/recording tools. Main use case: press a global hotkey (or run a CLI command), type something remembered about a file ("wifi password", "loan pre-approval"), get the file in under a second, act on it (open/reveal/copy/drag).
+
+
+Success criteria — end of Phase 1 (as defined in Section 10):
+
+
+1. hindsightd starts, opens all stores, applies migrations, and serves JSON-RPC on a 0600-permission Unix socket.
+2. hindsight index add ~/TestCorpus enqueues and indexes a folder of plain-text/Markdown files through the persistent queue and worker pool.
+3. hindsight search "some phrase" returns ranked BM25 results with snippets in < 100 ms p95 on a 5,000-file corpus.
+4. Killing the daemon mid-index (kill -9) and restarting resumes the queue with no lost or duplicated work (verified by an integration test).
+5. hindsight status reports files indexed / queued / failed accurately.
+6. Zero network calls occur at runtime (verified by a test asserting HTTP execution exists nowhere outside internal/integrations/modelDownload, which is disabled in Phase 1).
+7. go build ./..., go vet ./..., and go test ./... all pass with zero errors and ≥ 70 % coverage on services and repositories.
+
+
+________________
+
+
+2. Tech Stack — Every Choice Justified
+Layer
+	Technology
+	Why this over alternatives
+	Language
+	Go 1.24+
+	Single static-ish binary per OS; tiny resident footprint for an always-on daemon; goroutine pipelines for concurrent extraction; first-class cross-compilation. Rust doubles solo dev time; Node/Electron fails the "idle at ~50 MB" bar.
+	Framework
+	None (stdlib + small libraries)
+	A daemon needs no web framework. net for the Unix socket, hand-rolled JSON-RPC 2.0 (~200 lines), spf13/cobra for the CLI. Frameworks add dependency surface to a privacy product whose pitch includes auditability.
+	Database
+	SQLite via modernc.org/sqlite (pure Go)
+	Metadata, queue, and settings are relational and single-user. The pure-Go driver keeps CGO confined to the integrations that earn it (OCR, ONNX).
+	ORM/Query layer
+	Hand-written SQL in repositories; no ORM
+	Seven tables. An ORM hides the queries an implementer must keep obviously correct; every query lives in exactly one repository file.
+	Auth
+	None — OS-level: Unix socket 0600, data dir 0700
+	Local single-user product. The OS user boundary is the auth boundary.
+	AI/ML layer
+	OCR: Apple Vision via Obj-C/CGO bridge (darwin) and Tesseract via gosseract (linux/windows), both wrapped as integrations. Embeddings: all-MiniLM-L6-v2 ONNX (~90 MB) via onnxruntime_go, wrapped as an integration. Vector store: chromem-go (pure Go).
+	Platform-best OCR beats uniform-mediocre. MiniLM is CPU-fast and sufficient for snippet-length text. Brute-force cosine over ≤100k vectors is single-digit ms. All local; API-based ML is forbidden.
+	Queue/async
+	SQLite-backed persistent job queue (pipeline/queue) + bounded goroutine worker pool
+	Survives crash/sleep/quit (non-negotiable for trust); zero extra infrastructure. External brokers violate the single-binary constraint; bare channels lose state on crash.
+	Logging
+	log/slog through the context-scoped logging utilities in utils/logger.go (request-scoped logger + request ID carried in context.Context), JSON file with rotation + console; sensitive-key masking on by default
+	The daemon serves concurrent RPC requests and runs concurrent pipeline jobs; a logger and request ID travel in the context so every log line is correlated to the request or job that produced it, without threading logger parameters through every call.
+	Caching
+	Thumbnail files on disk (content-hash-named); LRU (size 128) for query embeddings; lazy-loaded/idle-unloaded ONNX session
+	Thumbnails are the only heavy derived artifact; the LRU makes keystroke-burst search cheap.
+	Observability
+	In-process metrics exposed via system.status RPC; zero telemetry
+	The user is the only operator; observability means they can answer "why isn't X indexed" from hindsight status.
+	Deployment
+	goreleaser: signed+notarized .dmg (macOS), .tar.gz + Homebrew tap + AUR (Linux); launchd plist / systemd user unit installed by hindsight service install
+	One-command multi-platform releases; no Docker (a desktop daemon in a container cannot watch user folders sanely).
+	
+
+Pinned dependency list (use exactly these; add nothing without a rule-level reason): modernc.org/sqlite, github.com/blevesearch/bleve/v2, github.com/philippgille/chromem-go, github.com/fsnotify/fsnotify, github.com/spf13/cobra, github.com/yalue/onnxruntime_go, github.com/otiai10/gosseract/v2 (build-tagged), golang.org/x/time/rate, golang.org/x/sync/errgroup, github.com/BurntSushi/toml, github.com/google/uuid, github.com/stretchr/testify (tests only).
+
+
+________________
+
+
+3. Naming Conventions — Enforced Everywhere
+Type
+	Convention
+	Example
+	Directories
+	Single lowercase word where possible; lowerCamelCase for multiword package directories
+	handlers, customTypes, fullTextStore, modelDownload
+	Package clauses
+	Always all-lowercase single identifier (Go compiler/style norm), even when the directory is camelCase
+	directory customTypes/ → package customtypes
+	Go files
+	lowerCamelCase.go. Every package's type definitions and constructors live in init.go; implementation lives in named files. Standard entry files stay lowercase (main.go, app.go).
+	envConfig.go, fileRepository.go, visionClient.go
+	init.go convention
+	init.go contains struct definitions, interface declarations, and New* constructor functions only — no methods, no logic. It must never contain a Go func init(); implicit initialization is forbidden project-wide.
+	repositories/init.go defines FileRepository + NewFileRepository
+	Test files
+	Tests live under the root tests/ tree (Section 4), mirroring package names. File names are camelCase but must end in the toolchain-mandated _test.go suffix — Go only executes files ending in _test.go.
+	tests/unit/config/envConfig_test.go
+	Migrations
+	NNNNDescription.up.sql / .down.sql, zero-padded, camelCase description
+	0001Baseline.up.sql
+	Shell scripts
+	kebab-case.sh
+	sign-release.sh
+	Structs
+	PascalCase exported / lowerCamelCase unexported; no I prefix, no Impl suffix
+	FileRepository, searchService
+	Functions/variables
+	PascalCase exported / lowerCamelCase unexported; verbs for functions, nouns for variables; self-explanatory without comments
+	EnqueueFileForExtraction, contentHash
+	Interfaces
+	Capability noun (-er where natural), defined in the consuming package; implementations named by technology
+	Extractor, Embedder, OCRClient; implementations VisionClient, TesseractClient
+	Constants/enums
+	Enum values: typed strings in domain, PascalCase with type prefix. Tunable application constants: exposed only via getter functions in config
+	FileStatusIndexed FileStatus = "indexed"; config.ChunkTokenCount()
+	Config accessors
+	Getters with self-explanatory names: environment-derived values as methods on the injected *config.Config; fixed constants as package-level getter functions
+	configuration.DataDirectory(), config.ShutdownDrainTimeout()
+	Error codes
+	Typed string codes (config.CustomErrorCode), values SCREAMING_SNAKE_CASE, stored unexported and exposed only through getter functions — never a bare exported constant
+	config.GetErrCodeRecordNotFound() → "RECORD_NOT_FOUND"
+	User-facing messages
+	Reusable message constants in config/messages.go — never inline strings in handlers
+	config.MessageFolderNotFound
+	Database
+	snake_case plural tables; snake_case columns; FK columns <singular>_id
+	queue_jobs, file_id
+	RPC methods
+	namespace.verbObject camelCase; namespaces index, search, files, system
+	index.addFolder, search.query
+	Env variables
+	HINDSIGHT_ prefix, SCREAMING_SNAKE_CASE
+	HINDSIGHT_DATA_DIR
+	Log keys
+	snake_case attributes; request_id present on every request/job-scoped line
+	slog.Int("queue_depth", queueDepth)
+	
+
+Abbreviation rule. No abbreviations in identifiers, files, or packages unless industry-standard (HTTP, API, DTO, OCR, PDF, RPC, SQL, ONNX, URL, ID, CGO).
+
+
+Comments rule. Code must be self-explanatory through naming and structure. Comments only where they add context code cannot carry (a non-obvious invariant, a platform quirk, a deliberate trade-off, the reason behind an atomic SQL pattern). Narrating what code does is a review failure.
+
+
+Build-tag rule. camelCase file names disable Go's implicit _darwin.go platform detection, so every platform- or CGO-specific file carries an explicit //go:build directive as its first line. A platform file without an explicit directive is a review failure.
+
+
+Additional hard rules: context.Context is the first parameter of every function that performs I/O; errors are always wrapped with %w; the utils/helpers split is strict (Section 6); no package named common or misc.
+
+
+________________
+
+
+4. Folder Structure — Complete Annotated Tree
+Format per annotation: belongs here | never goes here.
+
+
+hindsight/                                  # module github.com/hindsight-app/hindsight
+
+
+├── cmd/
+
+
+│   ├── hindsightd/
+
+
+│   │   ├── main.go                         # daemon bootstrap ONLY: config.Load, signal context, App start | no wiring, no logic
+
+
+│   │   └── app.go                          # App struct + ordered init methods + Start/Stop lifecycle per §5 | no business logic, no SQL
+
+
+│   └── hindsight/
+
+
+│       ├── main.go                         # CLI bootstrap ONLY | no command definitions
+
+
+│       └── app.go                          # cobra command tree + RPC client wiring | no direct store access — daemon via RPC only
+
+
+├── internal/
+
+
+│   ├── config/
+
+
+│   │   ├── envConfig.go                    # Config struct, Load(), Validate(), env+TOML merge, getter methods | the ONLY place os.Getenv is called
+
+
+│   │   ├── app.go                          # app-level constants via getter functions, incl. GetSensitiveLogKeys() | no environment reads, no logic
+
+
+│   │   ├── errors.go                       # CustomErrorCode type, CustomError type, NewCustomError, unexported code registry + Get* getters, sentinel errors | no transport mapping
+
+
+│   │   └── messages.go                     # reusable user-facing message constants | no formatting logic
+
+
+│   ├── customTypes/
+
+
+│   │   ├── init.go                         # type declarations
+
+
+│   │   ├── paginationCursor.go             # opaque cursor encode/decode for every list API | no query logic
+
+
+│   │   └── unixMilliseconds.go             # timestamp type shared by DB rows, DTOs, domain | no UI formatting
+
+
+│   ├── domain/
+
+
+│   │   ├── init.go                         # entity + enum type declarations
+
+
+│   │   └── file.go                         # File, Folder, Chunk, QueueJob, SearchResult invariant methods | pure data; no I/O; imports only customtypes + config
+
+
+│   ├── utils/                              # GENERIC, domain-agnostic | no business logic, no HINDSIGHT concepts
+
+
+│   │   ├── logger.go                       # context-scoped logging: LoggerKey/RequestIDKey, NewLogger, WithLogger/WithRequestID, LogInfo/LogDebug/LogError/LogErrorWithStacktrace, LogInfoWithTimeTaken, LogWithMasking + maskAny
+
+
+│   │   ├── generics.go                     # small generic helpers (Map, Filter, Pointer, Coalesce)
+
+
+│   │   ├── responses.go                    # envelope shaping, CustomError→RPC-code mapping, DecodeParams (strict), cursor/limit parsing
+
+
+│   │   ├── retry.go                        # exponential backoff + jitter execution wrapper
+
+
+│   │   ├── time.go                         # standardized conversions to/from customtypes.UnixMilliseconds, ComputeTimeTaken
+
+
+│   │   ├── crypto.go                       # streaming BLAKE2b content hash, base64 encode/decode
+
+
+│   │   └── http.go                         # pure request-construction/response-decoding helpers | never executes requests — execution lives only in integrations/modelDownload
+
+
+│   ├── helpers/                            # DOMAIN-AWARE, service-agnostic, pure | no I/O, no state, no store/repository access, no config reads
+
+
+│   │   ├── snippetBuilder.go               # highlighted snippet assembly from match spans
+
+
+│   │   └── mimeClassifier.go               # MIME → domain.FileTypeCategory + extractor routing key
+
+
+│   ├── integrations/                       # ALL foreign boundaries: every CGO bridge, exec'd binary, and network client
+
+
+│   │   ├── appleVision/                    # //go:build darwin && cgo on every file
+
+
+│   │   │   ├── init.go                     # VisionClient struct + NewVisionClient
+
+
+│   │   │   └── visionClient.go             # Obj-C bridge: RecognizeText(ctx, imageBytes) | no domain types, no routing decisions
+
+
+│   │   ├── tesseract/                      # //go:build (linux || windows) && cgo && !noocr
+
+
+│   │   │   ├── init.go
+
+
+│   │   │   └── tesseractClient.go          # gosseract wrapper, same result shape as Vision
+
+
+│   │   ├── poppler/
+
+
+│   │   │   ├── init.go
+
+
+│   │   │   └── pdfToTextClient.go          # exec wrapper around bundled pdftotext with timeout + stderr capture | no OCR routing
+
+
+│   │   ├── onnxRuntime/                    # //go:build cgo
+
+
+│   │   │   ├── init.go
+
+
+│   │   │   └── embeddingSession.go         # model load / idle-unload / EmbedBatch | no chunking policy
+
+
+│   │   └── modelDownload/
+
+
+│   │       ├── init.go
+
+
+│   │       └── modelDownloader.go          # the ONLY place HTTP requests execute: checksummed model download, honors NetworkDisabled
+
+
+│   ├── stores/                             # infrastructure: open/close/migrate/ping + low-level index primitives
+
+
+│   │   ├── sqliteStore/
+
+
+│   │   │   ├── init.go                     # SqliteStore struct + NewSqliteStore
+
+
+│   │   │   └── sqliteStore.go              # Open/Ping/Close/Migrate, embedded migrations, PRAGMAs | no queries — repositories own SQL
+
+
+│   │   ├── fullTextStore/
+
+
+│   │   │   ├── init.go
+
+
+│   │   │   └── fullTextStore.go            # Bleve open/mapping/Index/Delete/Search w/ highlights | no ranking fusion
+
+
+│   │   └── vectorStore/
+
+
+│   │       ├── init.go
+
+
+│   │       └── vectorStore.go              # chromem collection Upsert/Delete/Query | no embedding computation
+
+
+│   ├── repositories/
+
+
+│   │   ├── init.go                         # ALL repository structs + New* constructors
+
+
+│   │   ├── fileRepository.go               # all SQL for files+folders+chunks | no business rules
+
+
+│   │   ├── queueRepository.go              # all SQL for queue_jobs (atomic claim via UPDATE...RETURNING) | no retry policy
+
+
+│   │   └── settingsRepository.go           # all SQL for settings + search_log
+
+
+│   ├── services/
+
+
+│   │   ├── init.go                         # ALL service structs + New* constructors with injected dependencies
+
+
+│   │   ├── indexService.go                 # add/remove folder, rescan orchestration, status aggregation, queue-prune operation | no SQL, no fs walking
+
+
+│   │   ├── searchService.go                # fan-out BM25 ∥ vector, RRF fusion, boosts, hydrate | injected stores only
+
+
+│   │   └── fileService.go                  # get/reindex/mark-missing single files
+
+
+│   ├── pipeline/                           # long-running subsystems with Start(ctx) lifecycles
+
+
+│   │   ├── watcher/
+
+
+│   │   │   ├── init.go
+
+
+│   │   │   └── fileSystemWatcher.go        # fsnotify wrapper + per-path debounce | emits normalized events only
+
+
+│   │   ├── scanner/
+
+
+│   │   │   ├── init.go
+
+
+│   │   │   └── reconciliationScanner.go    # disk-vs-DB diff walk | read-only fs + repository access; no extraction
+
+
+│   │   ├── queue/
+
+
+│   │   │   ├── init.go
+
+
+│   │   │   └── persistentQueue.go          # Enqueue, worker pool, retry via utils.Retry semantics, throttle hooks | no extractor logic
+
+
+│   │   ├── extractors/                     # pure-Go orchestration; engines consumed via interfaces defined HERE
+
+
+│   │   │   ├── init.go                     # Extractor + OCRClient interfaces, registry struct, constructors
+
+
+│   │   │   ├── extractor.go                # MIME registry routing via helpers.ClassifyMime | no engine bindings
+
+
+│   │   │   ├── textExtractor.go            # plain text/md/csv (pure Go)
+
+
+│   │   │   ├── pdfExtractor.go             # poppler client + pure-Go fallback + scanned→OCR routing | no exec code
+
+
+│   │   │   ├── ocrExtractor.go             # consumes OCRClient; no client available → filename-only indexing (real degradation, not a stub)
+
+
+│   │   │   └── thumbnailGenerator.go       # image decode + resize to thumbnail cache
+
+
+│   │   └── embeddings/
+
+
+│   │       ├── init.go                     # Embedder interface + implementation structs + constructors
+
+
+│   │       ├── embedder.go                 # batching over an Embedder
+
+
+│   │       ├── textChunker.go              # 500-token overlapping chunking
+
+
+│   │       ├── onnxEmbedder.go             # thin adapter over integrations/onnxRuntime.EmbeddingSession
+
+
+│   │       └── noopEmbedder.go             # deterministic vectors (tests/degraded) — real, working implementation
+
+
+│   ├── scheduler/
+
+
+│   │   ├── init.go                         # JobManager struct + NewJobManager + StartJobs/StopJobs | no job logic
+
+
+│   │   ├── reconciliationRescan.go         # reconciliationRescanJob(): schedule + invocation of indexService rescans
+
+
+│   │   └── dailyQueuePrune.go              # dailyQueuePruneJob(): schedule + invocation of queue prune
+
+
+│   ├── handlers/
+
+
+│   │   ├── init.go                         # ALL handler structs + constructor injections (services only)
+
+
+│   │   ├── indexHandler.go                 # strict-decode+validate params → indexService → envelope | no logic, no SQL, no fs access
+
+
+│   │   ├── searchHandler.go
+
+
+│   │   ├── filesHandler.go
+
+
+│   │   └── systemHandler.go                # ping, version, status, shutdown
+
+
+│   ├── transport/
+
+
+│   │   └── rpc/
+
+
+│   │       ├── init.go                     # Server/Client structs, method-registry type, constructors
+
+
+│   │       ├── rpcServer.go                # Unix socket listener, JSON-RPC 2.0 framing, interceptor chain (recovery, request-ID+logger injection, logging, timeout) | no handler logic
+
+
+│   │       ├── rpcClient.go                # CLI-side RPC client
+
+
+│   │       └── envelope.go                 # request/response/error envelope types (delegates shaping to utils/responses)
+
+
+│   └── platform/
+
+
+│       ├── defaultPaths.go                 # default data/socket/log dirs per OS
+
+
+│       └── powerState.go                   # on-battery / user-active signals (cross-platform stub; real impls post-v1)
+
+
+├── migrations/
+
+
+│   ├── 0001Baseline.up.sql                 # entire Section 7 schema in one baseline
+
+
+│   └── 0001Baseline.down.sql
+
+
+├── tests/                                  # ALL tests segregated from source; tests/ packages import internal/ (legal within the module)
+
+
+│   ├── testingData/
+
+
+│   │   ├── corpusText/  corpusImages/  corpusPdf/
+
+
+│   ├── unit/                               # fast, dependency-free, black-box via exported APIs
+
+
+│   │   ├── config/envConfig_test.go
+
+
+│   │   ├── customTypes/customTypes_test.go
+
+
+│   │   ├── domain/domain_test.go
+
+
+│   │   ├── utils/utils_test.go
+
+
+│   │   ├── helpers/helpers_test.go
+
+
+│   │   ├── extractors/extractors_test.go   # engine clients faked via the OCRClient interface
+
+
+│   │   └── scheduler/scheduler_test.go
+
+
+│   └── integration/                        # slower tests requiring SQLite/Bleve/exec/CGO; //go:build-gated where needed
+
+
+│       ├── integrations/appleVision_test.go, poppler_test.go, tesseract_test.go
+
+
+│       ├── stores/sqliteStore_test.go, fullTextStore_test.go
+
+
+│       ├── repositories/repositories_test.go
+
+
+│       ├── services/services_test.go
+
+
+│       ├── transport/rpc_test.go
+
+
+│       └── pipeline/queueResume_test.go    # the mandatory kill‑9 crash-resume test
+
+
+├── scripts/
+
+
+│   ├── benchmarkSearch.go                  # p95 latency harness against a generated 5k corpus
+
+
+│   └── generateCorpus.go                   # deterministic synthetic corpus generator
+
+
+├── .goreleaser.yaml
+
+
+├── Makefile
+
+
+├── go.mod / go.sum
+
+
+└── README.md
+
+
+Why the separations exist. config is the base layer: everything imports it, it imports nothing internal — which is why error codes, the CustomError type, sentinel errors, user-facing messages, and the sensitive-log-key list live there. customTypes holds reusable primitives that transport DTOs need without importing business entities; domain holds entities and enums, pure and I/O-free. utils vs helpers: could this function ship in any Go project unchanged (→ utils)? Is it HINDSIGHT-domain-aware but useful to more than one service/pipeline package (→ helpers)? Anything with I/O, state, or a product decision belongs in its proper layer. integrations makes every boundary with foreign code one auditable layer — the no-network rule, CGO isolation, and the CGO_ENABLED=0 degradation guarantee are all enforced against this directory; pipeline stays pure-Go orchestration consuming integrations through interfaces it defines. repositories is the only SQL; stores is infrastructure primitives. scheduler centralizes every periodic trigger, one file per job. tests/ segregates all test code, forcing honest public surfaces.
+
+
+________________
+
+
+5. Application Bootstrap & Lifecycle
+5.1 Layer flow — strict, no exceptions
+CLI / hotkey UI → transport/rpc → handlers → services → repositories → stores(sqliteStore)
+
+
+                                           → services → stores(fullTextStore/vectorStore)
+
+
+                                           → services ← scheduler (periodic triggers)
+
+
+                                           → pipeline (queue/watcher/scanner/extractors/embeddings)
+
+
+                                                        └→ integrations (appleVision/tesseract/poppler/onnxRuntime)
+
+
+                                           → helpers / utils (pure functions, callable from any layer above stores)
+5.2 Per-layer contracts
+Layer
+	Accepts
+	Returns
+	Must do
+	Must not
+	Calls (only)
+	transport/rpc
+	raw socket bytes
+	JSON-RPC envelopes
+	framing, method routing, interceptors (panic recovery, request-ID + logger injection into ctx, request logging, per-request timeout)
+	interpret params beyond JSON decode; domain logic
+	handlers, utils
+	handlers
+	raw params (json.RawMessage) + ctx
+	(result any, *config.CustomError)
+	strict-decode params (unknown fields rejected), validate every field, call one service method, translate sentinel errors → CustomError with config codes/messages, shape DTOs
+	business rules; SQL; fs access; calling other handlers
+	services, domain, customtypes, config, utils
+	services
+	validated domain inputs + ctx
+	domain types + wrapped errors
+	all business logic: orchestration, fusion, status aggregation, transactions via repository-provided Tx
+	SQL strings; socket/JSON concerns; tickers; goroutine leaks
+	repositories, stores(fullText/vector), pipeline interfaces, helpers, utils
+	scheduler
+	root ctx
+	— (lifecycle)
+	own every periodic trigger; invoke services on schedule; jittered start; skip-if-still-running guard; per-run job context with request ID
+	job business logic; direct repository/store access
+	services, utils
+	repositories
+	domain types + ctx (+ Tx)
+	domain types + wrapped errors (config.ErrRecordNotFound etc.)
+	own 100 % of SQL; parameterized queries only; map rows↔domain
+	business decisions; retries; calling services or other repositories
+	stores/sqliteStore, config
+	stores
+	primitives / index documents
+	primitives + errors
+	open/ping/close/migrate; low-level index operations; PRAGMAs
+	queries owned by repositories; ranking; validation
+	driver libraries only
+	pipeline
+	events / jobs + ctx
+	via channels & repository writes
+	own long-running goroutines with Start(ctx)/graceful drain; retry/backoff (queue); debounce (watcher); per-job context with request ID for log correlation
+	direct store access except through repositories; RPC types; engine bindings
+	repositories, integrations (via pipeline-defined interfaces), helpers, utils
+	integrations
+	plain inputs + ctx
+	plain results + wrapped errors
+	wrap exactly one foreign boundary each; timeouts; resource cleanup
+	domain types; business decisions; calling other internal layers
+	foreign libraries/binaries, utils/http (modelDownload only)
+	helpers
+	domain types (read-only)
+	domain types / plain values
+	pure domain-aware computation reused across services/pipeline
+	I/O; state; config reads
+	domain, customtypes, utils
+	utils
+	plain values / ctx
+	plain values
+	pure generic computation; logger construction and context accessors; envelope shaping
+	anything HINDSIGHT-domain-specific
+	stdlib + config only
+	5.3 Bootstrap order — construct forward, shut down in exact reverse
+config.Load()+Validate() → logger → stores (sqlite→ping→migrate, fullText, vector) → integrations (constructed lazy) → repositories → services → pipeline (queue → extractors/embeddings wiring → scanner → watcher) → scheduler → handlers → transport/rpc (socket last, so the API never serves before the system behind it is ready). Shutdown: rpc stops accepting → scheduler StopJobs → watcher stops → queue drains (max config.ShutdownDrainTimeout() = 10 s) → integrations release → stores close → socket file removed. A kill -9 at any moment must still satisfy Success Criterion 4.
+5.4 The App pattern (cmd/hindsightd/app.go)
+The daemon is an App struct with one field per subsystem, built by NewApp through ordered, named init*/load* methods, then run by Start(ctx) which performs connectivity checks, starts background subsystems with deferred stops, and serves until error or signal:
+
+
+type App struct {
+
+
+        configuration   *config.Config
+
+
+        logger          *slog.Logger
+
+
+        sqliteStore     *sqlitestore.SqliteStore
+
+
+        fullTextStore   *fulltextstore.FullTextStore
+
+
+        vectorStore     *vectorstore.VectorStore
+
+
+        fileRepository  *repositories.FileRepository
+
+
+        queueRepository *repositories.QueueRepository
+
+
+        indexService    *services.IndexService
+
+
+        searchService   *services.SearchService
+
+
+        persistentQueue *queue.PersistentQueue
+
+
+        watcher         *watcher.FileSystemWatcher
+
+
+        jobManager      *scheduler.JobManager
+
+
+        rpcServer       *rpc.Server
+
+
+}
+
+
+func NewApp(configuration *config.Config) (*App, error) {
+
+
+        app := &App{configuration: configuration}
+
+
+        app.initLogger()
+
+
+        if err := app.initStores(); err != nil {
+
+
+                return nil, fmt.Errorf("init stores: %w", err)
+
+
+        }
+
+
+        app.initIntegrations()
+
+
+        app.initRepositories()
+
+
+        app.initServices()
+
+
+        app.initPipeline()
+
+
+        app.loadScheduledJobs()
+
+
+        app.loadRPCServer() // registers handlers; socket not yet created
+
+
+        return app, nil
+
+
+}
+
+
+func (app *App) Start(ctx context.Context) error {
+
+
+        if err := app.sqliteStore.Ping(ctx); err != nil {
+
+
+                return fmt.Errorf("sqlite connectivity check: %w", err)
+
+
+        }
+
+
+        app.persistentQueue.Start(ctx)
+
+
+        defer app.persistentQueue.Drain()
+
+
+        app.watcher.Start(ctx)
+
+
+        defer app.watcher.Stop()
+
+
+        app.jobManager.StartJobs(ctx)
+
+
+        defer app.jobManager.StopJobs()
+
+
+        utils.LogInfoWithoutCtx(app.logger, "starting rpc server", slog.String("socket", app.configuration.SocketPath()))
+
+
+        serveErr := make(chan error, 1)
+
+
+        go func() {
+
+
+                serveErr <- app.rpcServer.Serve(ctx) // creates socket 0600, accepts until closed
+
+
+        }()
+
+
+        select {
+
+
+        case err := <-serveErr:
+
+
+                return err
+
+
+        case <-ctx.Done():
+
+
+                shutdownCtx, cancel := context.WithTimeout(context.Background(), config.ShutdownDrainTimeout())
+
+
+                defer cancel()
+
+
+                return app.rpcServer.Shutdown(shutdownCtx) // deferred stops then run in reverse declaration order
+
+
+        }
+
+
+}
+
+
+main.go stays trivial and owns the signal context:
+
+
+func main() {
+
+
+        configuration, err := config.Load()
+
+
+        if err != nil {
+
+
+                fmt.Fprintln(os.Stderr, "failed to load configuration:", err)
+
+
+                os.Exit(1)
+
+
+        }
+
+
+        ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+
+
+        defer cancel()
+
+
+        app, err := NewApp(configuration)
+
+
+        if err != nil {
+
+
+                fmt.Fprintln(os.Stderr, "failed to build application:", err)
+
+
+                os.Exit(1)
+
+
+        }
+
+
+        if err := app.Start(ctx); err != nil {
+
+
+                fmt.Fprintln(os.Stderr, "daemon exited with error:", err)
+
+
+                os.Exit(1)
+
+
+        }
+
+
+}
+
+
+________________
+
+
+6. Module Implementation Guide
+Snippets show the expected implementation style, not complete production code.
+6.1 config — configuration, constants, errors, messages
+Approach. The base layer: four files, zero internal imports. Environment parsing centralized; error codes and the shared error type live here so every layer can speak the same error language without import cycles.
+
+
+errors.go — typed codes + CustomError. Error codes are a typed string; the registry is unexported and exposed only through getter functions; CustomError carries the underlying error plus its code and is what handlers return to transport:
+
+
+type CustomErrorCode string
+
+
+type CustomError struct {
+
+
+        Err     error           `json:"error"`
+
+
+        ErrCode CustomErrorCode `json:"errCode"`
+
+
+}
+
+
+func NewCustomError(err error, errCode CustomErrorCode) *CustomError {
+
+
+        return &CustomError{Err: err, ErrCode: errCode}
+
+
+}
+
+
+func (customError *CustomError) Error() string { return customError.Err.Error() }
+
+
+type sharedErrCodes struct {
+
+
+        errCodeBadRequest          CustomErrorCode
+
+
+        errCodeInternalServerError CustomErrorCode
+
+
+        errCodeRecordNotFound      CustomErrorCode
+
+
+        errCodeConflict            CustomErrorCode
+
+
+        errCodeUnavailable         CustomErrorCode
+
+
+        errCodePayloadTooLarge     CustomErrorCode
+
+
+        errCodeRequestTimeout      CustomErrorCode
+
+
+}
+
+
+var errCodeRegistry = sharedErrCodes{
+
+
+        errCodeBadRequest:          "BAD_REQUEST",
+
+
+        errCodeInternalServerError: "INTERNAL_SERVER_ERROR",
+
+
+        errCodeRecordNotFound:      "RECORD_NOT_FOUND",
+
+
+        errCodeConflict:            "CONFLICT",
+
+
+        errCodeUnavailable:         "SERVICE_UNAVAILABLE",
+
+
+        errCodePayloadTooLarge:     "PAYLOAD_TOO_LARGE",
+
+
+        errCodeRequestTimeout:      "REQUEST_TIMEOUT",
+
+
+}
+
+
+func GetErrCodeBadRequest() CustomErrorCode          { return errCodeRegistry.errCodeBadRequest }
+
+
+func GetErrCodeInternalServerError() CustomErrorCode { return errCodeRegistry.errCodeInternalServerError }
+
+
+func GetErrCodeRecordNotFound() CustomErrorCode      { return errCodeRegistry.errCodeRecordNotFound }
+
+
+// ... one getter per code
+
+
+var (
+
+
+        ErrRecordNotFound   = errors.New("record not found")   // sentinel used by repositories
+
+
+        ErrValidationFailed = errors.New("validation failed")
+
+
+)
+
+
+envConfig.go — unexported fields, getter methods, Load() (defaults → TOML → env), Validate() failing fast with one clear message per problem. app.go — fixed constants behind getters (closed list in §9) plus GetSensitiveLogKeys() []string returning {"query", "snippet", "text", "path"} — the keys the logging layer masks by default, because even local log files should not accumulate the user's search history and file contents in plain sight. messages.go — MessageFolderNotFound, MessageFolderAlreadyAdded, etc.
+
+
+Pitfalls. Exporting a code constant directly (getter-only is the contract); adding a tunable anywhere else.
+6.2 customTypes and domain
+PaginationCursor (opaque base64 lastId|lastScore), UnixMilliseconds. domain: File, Folder, Chunk, QueueJob, SearchResult, typed enums matching Section 7's CHECK constraints exactly, with validity methods (func (fileStatus FileStatus) IsValid() bool). No I/O; wire DTOs are built in handlers, never here.
+6.3 utils — generic utilities
+logger.go — context-scoped logging. The logger and a per-request/per-job ID travel in the context; typed keys prevent collisions; accessors fall back to a no-op logger so library code never nil-checks. All log emission goes through these functions:
+
+
+type LoggerKey struct{}
+
+
+type RequestIDKey struct{}
+
+
+func NewLogger(level string, format string, logDirectory string) *slog.Logger {
+
+
+        // JSON file with rotation + console handler per format; called once in App.initLogger
+
+
+}
+
+
+func WithLogger(ctx context.Context, logger *slog.Logger) context.Context {
+
+
+        return context.WithValue(ctx, LoggerKey{}, logger)
+
+
+}
+
+
+func WithRequestID(ctx context.Context, requestID string) context.Context {
+
+
+        return context.WithValue(ctx, RequestIDKey{}, requestID)
+
+
+}
+
+
+func GetLogger(ctx context.Context) *slog.Logger {
+
+
+        if logger, ok := ctx.Value(LoggerKey{}).(*slog.Logger); ok {
+
+
+                return logger
+
+
+        }
+
+
+        return slog.New(slog.DiscardHandler) // no-op fallback: never nil, never panics
+
+
+}
+
+
+func GetRequestID(ctx context.Context) string {
+
+
+        if requestID, ok := ctx.Value(RequestIDKey{}).(string); ok {
+
+
+                return requestID
+
+
+        }
+
+
+        return "unknown"
+
+
+}
+
+
+func LogInfo(ctx context.Context, message string, attributes ...slog.Attr) {
+
+
+        GetLogger(ctx).LogAttrs(ctx, slog.LevelInfo, message,
+
+
+                append(attributes, slog.String("request_id", GetRequestID(ctx)))...)
+
+
+}
+
+
+func LogError(ctx context.Context, err error, attributes ...slog.Attr) {
+
+
+        GetLogger(ctx).LogAttrs(ctx, slog.LevelError, err.Error(),
+
+
+                append(attributes, slog.String("request_id", GetRequestID(ctx)))...)
+
+
+}
+
+
+func LogErrorWithStacktrace(ctx context.Context, err error, attributes ...slog.Attr) {
+
+
+        LogError(ctx, err, append(attributes, slog.String("stacktrace", string(debug.Stack())))...)
+
+
+}
+
+
+func LogInfoWithTimeTaken(ctx context.Context, message string, startTime time.Time) {
+
+
+        LogInfo(ctx, fmt.Sprintf("%s - time taken: %.2f ms", message, ComputeTimeTaken(startTime)))
+
+
+}
+
+
+func LogWithMasking(ctx context.Context, message string, data any, extraSensitiveKeys ...string) {
+
+
+        allKeys := append(extraSensitiveKeys, config.GetSensitiveLogKeys()...)
+
+
+        LogInfo(ctx, message, slog.Any("data", maskAny(data, allKeys...)))
+
+
+}
+
+
+LogInfoWithoutCtx(logger, ...) exists only for bootstrap lines before any request context — its doc comment says to prefer the ctx variants. Masking is not optional: search queries and extracted text pass through LogWithMasking on every info-level line that touches them; raw values may appear only at debug level.
+
+
+responses.go — envelope shaping + strict decoding. Owns the CustomErrorCode → JSON-RPC numeric code mapping (mirroring an error-code→status table), the standard envelopes, strict param decoding, and shared param parsing:
+
+
+func CustomErrorCodeToRPCCode(errCode config.CustomErrorCode) int {
+
+
+        mapping := map[config.CustomErrorCode]int{
+
+
+                config.GetErrCodeBadRequest():          1001,
+
+
+                config.GetErrCodeRecordNotFound():      1002,
+
+
+                config.GetErrCodeConflict():            1003,
+
+
+                config.GetErrCodeUnavailable():         1004,
+
+
+                config.GetErrCodePayloadTooLarge():     1005,
+
+
+                config.GetErrCodeRequestTimeout():      1006,
+
+
+        }
+
+
+        if rpcCode, exists := mapping[errCode]; exists {
+
+
+                return rpcCode
+
+
+        }
+
+
+        return 1000 // internal
+
+
+}
+
+
+func LogAndReturnCustomError(ctx context.Context, err error, errCode config.CustomErrorCode) *config.CustomError {
+
+
+        LogError(ctx, err)
+
+
+        return config.NewCustomError(err, errCode)
+
+
+}
+
+
+// DecodeParams rejects unknown fields so client typos fail loudly instead of silently.
+
+
+func DecodeParams(rawParams json.RawMessage, target any) error {
+
+
+        decoder := json.NewDecoder(bytes.NewReader(rawParams))
+
+
+        decoder.DisallowUnknownFields()
+
+
+        return decoder.Decode(target)
+
+
+}
+
+
+func ParseCursorLimitParams(limit int, cursor string, defaultLimit int, hardLimit int) (int, string) {
+
+
+        if limit <= 0 {
+
+
+                limit = defaultLimit
+
+
+        }
+
+
+        if limit > hardLimit {
+
+
+                limit = hardLimit
+
+
+        }
+
+
+        return limit, cursor
+
+
+}
+
+
+retry.go (policy struct + Retry(ctx, policy, operation) with backoff and jitter), generics.go (Map/Filter/Pointer/Coalesce), crypto.go (streaming BLAKE2b, base64), time.go (ComputeTimeTaken, UnixMilliseconds conversions), http.go (pure request builders/response decoders — never executes requests).
+
+
+Pitfall. Scope creep — a function used by one package belongs in that package; a domain-aware function belongs in helpers.
+6.4 helpers
+BuildSnippet(text, matchSpans, maxCharacters); ClassifyMime(mimeType) → domain.FileTypeCategory + extractor routing key. Pure only; the moment a helper wants a logger or a store it is not a helper.
+6.5 integrations — foreign boundaries
+One package per foreign engine, init.go with struct + constructor, one implementation file, every call context-bounded, results as plain structs:
+
+
+// integrations/appleVision/init.go
+
+
+//go:build darwin && cgo
+
+
+type VisionClient struct{}
+
+
+func NewVisionClient() *VisionClient { return &VisionClient{} }
+
+
+// integrations/appleVision/visionClient.go
+
+
+//go:build darwin && cgo
+
+
+func (visionClient *VisionClient) RecognizeText(ctx context.Context, imageBytes []byte) (OCRResult, error) {
+
+
+        startTime := time.Now()
+
+
+        defer utils.LogInfoWithTimeTaken(ctx, "vision ocr", startTime)
+
+
+        // Obj-C bridge call honoring ctx deadline; plain text + confidence + spans out.
+
+
+}
+
+
+Constructed in App.initIntegrations but lazy (ONNX loads on first EmbedBatch, unloads after idle; OCR engines initialize on first use); selection via configuration.OCREngine(). Each exposes Close(ctx), released during shutdown before stores. Pitfalls: business decisions creeping in ("skip low-confidence text" is extractor policy); missing explicit //go:build lines.
+6.6 stores
+sqliteStore: open with PRAGMAs (WAL, foreign_keys=ON, busy timeout), Ping(ctx) for the Start-time connectivity check, forward-only embedded migrations in per-migration transactions (version behind the binary's set → startup failure with a clear message), Database() *sql.DB, Close(). fullTextStore: Bleve mapping (text+filename, highlights, type/date facets), IndexChunk/DeleteFile/Search. vectorStore: chromem Upsert/DeleteFile/Query. Stores take primitives and return primitives; a store method mentioning domain belongs in a repository or service.
+6.7 repositories
+All structs + constructors in init.go; every SQL statement for a table lives in exactly one file; not-found maps to the sentinel; transactions via a repository-provided WithTx(ctx, func(tx) error) so a multi-write (file row + chunks + queue job) commits atomically:
+
+
+// repositories/init.go
+
+
+type FileRepository struct {
+
+
+        database *sql.DB
+
+
+}
+
+
+func NewFileRepository(database *sql.DB) *FileRepository {
+
+
+        return &FileRepository{database: database}
+
+
+}
+
+
+// repositories/fileRepository.go
+
+
+func (fileRepository *FileRepository) FindByPath(ctx context.Context, path string) (domain.File, error) {
+
+
+        row := fileRepository.database.QueryRowContext(ctx,
+
+
+                `SELECT id, folder_id, path, content_hash, status, fs_mtime
+
+
+                   FROM files WHERE path = ? AND deleted_at IS NULL`, path)
+
+
+        file, err := scanFile(row)
+
+
+        if errors.Is(err, sql.ErrNoRows) {
+
+
+                return domain.File{}, fmt.Errorf("find file by path %q: %w", path, config.ErrRecordNotFound)
+
+
+        }
+
+
+        return file, err
+
+
+}
+
+
+Rules: every read filters deleted_at IS NULL; parameterized queries only; no retries or product conditionals.
+6.8 services
+Stateless structs, dependencies injected via init.go constructors; every product decision lives here or in pipeline policy. searchService.Query fan-out shape:
+
+
+func (searchService *SearchService) Query(ctx context.Context, request domain.SearchRequest) (domain.SearchResponse, error) {
+
+
+        startTime := time.Now()
+
+
+        defer utils.LogInfoWithTimeTaken(ctx, "search query", startTime)
+
+
+        ctx, cancel := context.WithTimeout(ctx, searchService.configuration.SearchTimeout())
+
+
+        defer cancel()
+
+
+        group, groupCtx := errgroup.WithContext(ctx)
+
+
+        var keywordHits, semanticHits []rankedChunk
+
+
+        group.Go(func() (err error) { keywordHits, err = searchService.keywordSearch(groupCtx, request); return })
+
+
+        group.Go(func() (err error) { semanticHits, err = searchService.semanticSearch(groupCtx, request); return })
+
+
+        if err := group.Wait(); err != nil {
+
+
+                return domain.SearchResponse{}, fmt.Errorf("search fan-out: %w", err)
+
+
+        }
+
+
+        fused := fuseWithReciprocalRank(keywordHits, semanticHits, config.ReciprocalRankFusionConstant())
+
+
+        return searchService.hydrate(ctx, applyBoosts(fused, request))
+
+
+}
+
+
+Semantic-path failure degrades (sets degraded.semantic, logged via LogWithMasking so the query text is masked); keyword-path failure errors. indexService owns folder add/remove (soft-delete + index purge), rescan orchestration, status aggregation, and the queue-prune operation invoked by the scheduler. Pitfalls: tickers in services; reaching past repositories into sqliteStore.
+6.9 pipeline
+Constructor in init.go, Start(ctx) spawning owned goroutines, graceful drain on cancel. The queue is the concurrency core — workers claim atomically, execute with per-file timeout and a per-job context carrying a request ID for log correlation, and persist backoff via run_after:
+
+
+func (persistentQueue *PersistentQueue) Start(ctx context.Context) {
+
+
+        persistentQueue.workerGroup, ctx = errgroup.WithContext(ctx)
+
+
+        for workerIndex := 0; workerIndex < persistentQueue.configuration.WorkerCount(); workerIndex++ {
+
+
+                persistentQueue.workerGroup.Go(func() error { return persistentQueue.runWorker(ctx) })
+
+
+        }
+
+
+}
+
+
+func (persistentQueue *PersistentQueue) runWorker(ctx context.Context) error {
+
+
+        for {
+
+
+                job, err := persistentQueue.queueRepository.ClaimNextReady(ctx, persistentQueue.workerID)
+
+
+                switch {
+
+
+                case errors.Is(err, config.ErrRecordNotFound):
+
+
+                        if waitErr := persistentQueue.waitForWork(ctx); waitErr != nil {
+
+
+                                return nil // context cancelled: clean exit
+
+
+                        }
+
+
+                        continue
+
+
+                case err != nil:
+
+
+                        return fmt.Errorf("claim job: %w", err)
+
+
+                }
+
+
+                jobCtx := utils.WithRequestID(utils.WithLogger(ctx, persistentQueue.logger), uuid.NewString())
+
+
+                persistentQueue.execute(jobCtx, job)
+
+
+        }
+
+
+}
+
+
+Startup re-readies jobs left claimed by a crash. extractors: registry routes by helpers.ClassifyMime; ocrExtractor consumes the OCRClient interface declared in extractors/init.go — no client (CGO-free build or OCREngine()=none) → filename-only indexing recorded as partial. pdfExtractor: poppler → pure-Go fallback → image-only PDFs to OCR. embeddings: chunker (500/80 tokens), Embedder with onnxEmbedder adapter + noopEmbedder. watcher: fsnotify + 750 ms per-path debounce, emits normalized events, never decides. scanner: disk-vs-DB diff (new → enqueue, changed hash → re-extract, missing → missing). Pitfalls: unowned goroutines; a slow OCR without a per-file timeout blocking the pool; trusting watcher events (the scanner is the correctness backstop).
+6.10 scheduler
+A JobManager owns every ticker; jobs register in StartJobs, one method per job defined in its own file; StopJobs halts all tickers:
+
+
+// scheduler/init.go
+
+
+type JobManager struct {
+
+
+        logger       *slog.Logger
+
+
+        indexService *services.IndexService
+
+
+        tickers      []*time.Ticker
+
+
+        stop         chan struct{}
+
+
+        running      sync.WaitGroup
+
+
+}
+
+
+func NewJobManager(indexService *services.IndexService, logger *slog.Logger) *JobManager {
+
+
+        return &JobManager{indexService: indexService, logger: logger, stop: make(chan struct{})}
+
+
+}
+
+
+func (jobManager *JobManager) StartJobs(ctx context.Context) {
+
+
+        jobManager.reconciliationRescanJob(ctx)
+
+
+        jobManager.dailyQueuePruneJob(ctx)
+
+
+}
+
+
+func (jobManager *JobManager) StopJobs() {
+
+
+        close(jobManager.stop)
+
+
+        for _, ticker := range jobManager.tickers {
+
+
+                ticker.Stop()
+
+
+        }
+
+
+        jobManager.running.Wait()
+
+
+}
+
+
+// scheduler/reconciliationRescan.go
+
+
+func (jobManager *JobManager) reconciliationRescanJob(ctx context.Context) {
+
+
+        jobManager.schedule(ctx, "reconciliation_rescan", config.ReconciliationInterval(), true,
+
+
+                func(jobCtx context.Context) error { return jobManager.indexService.RescanAllFolders(jobCtx) })
+
+
+}
+
+
+schedule (in init.go's implementation file scope or a shared method) provides: jittered first tick, skip-if-still-running guard, per-run timeout, per-run context via utils.WithRequestID, outcome logged with LogInfoWithTimeTaken. Pitfalls: job logic in the scheduler; overlapping runs (the guard is mandatory).
+6.11 handlers
+Structs + constructor injections in init.go. Each method: strict-decode, validate, one service call, translate errors through utils.LogAndReturnCustomError:
+
+
+func (searchHandler *SearchHandler) Query(ctx context.Context, rawParams json.RawMessage) (any, *config.CustomError) {
+
+
+        var params SearchQueryParams
+
+
+        if err := utils.DecodeParams(rawParams, &params); err != nil {
+
+
+                return nil, utils.LogAndReturnCustomError(ctx, fmt.Errorf("decode search params: %w", err), config.GetErrCodeBadRequest())
+
+
+        }
+
+
+        if err := params.Validate(); err != nil {
+
+
+                return nil, utils.LogAndReturnCustomError(ctx, err, config.GetErrCodeBadRequest())
+
+
+        }
+
+
+        response, err := searchHandler.searchService.Query(ctx, params.toDomainRequest())
+
+
+        switch {
+
+
+        case errors.Is(err, config.ErrRecordNotFound):
+
+
+                return nil, utils.LogAndReturnCustomError(ctx, err, config.GetErrCodeRecordNotFound())
+
+
+        case err != nil:
+
+
+                return nil, utils.LogAndReturnCustomError(ctx, err, config.GetErrCodeInternalServerError())
+
+
+        }
+
+
+        return toSearchQueryDTO(response), nil
+
+
+}
+
+
+Pitfalls: product conditionals (belong in services); inline user-facing strings (use config/messages.go); handlers calling handlers.
+6.12 transport/rpc
+Unix socket (0600), newline-delimited JSON-RPC 2.0, method registry, interceptor chain applied to every request — recovery, context enrichment (request ID + logger), logging, timeout:
+
+
+type methodFunc func(context.Context, json.RawMessage) (any, *config.CustomError)
+
+
+func (server *Server) handle(ctx context.Context, request request) response {
+
+
+        handlerFunc, exists := server.methods[request.Method]
+
+
+        if !exists {
+
+
+                return methodNotFound(request)
+
+
+        }
+
+
+        ctx = utils.WithRequestID(utils.WithLogger(ctx, server.logger), uuid.NewString())
+
+
+        ctx, cancel := context.WithTimeout(ctx, server.configuration.SearchTimeout())
+
+
+        defer cancel()
+
+
+        startTime := time.Now()
+
+
+        defer func() {
+
+
+                if recovered := recover(); recovered != nil {
+
+
+                        utils.LogErrorWithStacktrace(ctx, fmt.Errorf("panic in %s: %v", request.Method, recovered))
+
+
+                }
+
+
+                utils.LogInfoWithTimeTaken(ctx, request.Method, startTime)
+
+
+        }()
+
+
+        result, customError := handlerFunc(ctx, request.Params)
+
+
+        if customError != nil {
+
+
+                return errorResponse(request, utils.CustomErrorCodeToRPCCode(customError.ErrCode), customError)
+
+
+        }
+
+
+        return successResponse(request, result, time.Since(startTime))
+
+
+}
+
+
+The Client mirrors the server for the CLI: dial socket, send, decode envelope, surface errCode/message as exit codes and messages. Socket created last (§5.3). Panic → INTERNAL_SERVER_ERROR envelope, stack logged, process survives.
+6.13 platform and cmd
+platform: pure per-OS defaults + powerState stub. cmd/*: exactly main.go + app.go per binary (§5.4); the CLI's app.go builds the cobra tree, each verb a thin RPC call with --json passthrough.
+
+
+________________
+
+
+7. Database Schema
+SQLite, WAL mode, foreign_keys = ON. All timestamps are Unix milliseconds (INTEGER, mapped to customtypes.UnixMilliseconds). Every table carries created_at (NOT NULL), updated_at (NOT NULL), deleted_at (NULL = live) — soft delete everywhere; repositories append AND deleted_at IS NULL to every read; hard DELETE is forbidden except the queue_jobs prune below.
+
+
+Table: folders
+
+
+Field
+	Type
+	Constraints
+	id
+	INTEGER
+	PK AUTOINCREMENT
+	path
+	TEXT
+	NOT NULL, UNIQUE (absolute, cleaned)
+	enabled
+	INTEGER
+	NOT NULL DEFAULT 1 (bool)
+	last_scanned_at
+	INTEGER
+	NULL
+	created_at / updated_at / deleted_at
+	INTEGER
+	as above
+	
+
+Table: files
+
+
+Field
+	Type
+	Constraints
+	id
+	INTEGER
+	PK AUTOINCREMENT
+	folder_id
+	INTEGER
+	NOT NULL, FK → folders(id) ON DELETE RESTRICT
+	path
+	TEXT
+	NOT NULL, UNIQUE
+	content_hash
+	TEXT
+	NULL until extracted (BLAKE2b-256 hex)
+	size_bytes
+	INTEGER
+	NOT NULL
+	mime_type
+	TEXT
+	NOT NULL
+	fs_mtime
+	INTEGER
+	NOT NULL
+	status
+	TEXT
+	NOT NULL, CHECK IN ('pending','extracting','indexed','partial','failed','missing')
+	error
+	TEXT
+	NULL (last failure message)
+	extractor
+	TEXT
+	NULL
+	text_len
+	INTEGER
+	NOT NULL DEFAULT 0
+	thumbnail_path
+	TEXT
+	NULL
+	indexed_at
+	INTEGER
+	NULL
+	created_at / updated_at / deleted_at
+	INTEGER
+	as above
+	
+
+Indexes: idx_files_folder_id(folder_id), idx_files_status(status), idx_files_hash(content_hash), idx_files_mtime(fs_mtime), partial idx_files_live(path) WHERE deleted_at IS NULL.
+
+
+Table: chunks — searchable text units (Bleve doc ID and chromem vector ID are both chunk:<id>)
+
+
+Field
+	Type
+	Constraints
+	id
+	INTEGER
+	PK AUTOINCREMENT
+	file_id
+	INTEGER
+	NOT NULL, FK → files(id) ON DELETE CASCADE
+	seq
+	INTEGER
+	NOT NULL
+	text
+	TEXT
+	NOT NULL
+	char_start / char_end
+	INTEGER
+	NOT NULL
+	embedded
+	INTEGER
+	NOT NULL DEFAULT 0 (bool)
+	created_at / updated_at / deleted_at
+	INTEGER
+	as above
+	
+
+Constraints: UNIQUE(file_id, seq). Indexes: idx_chunks_file_id(file_id), idx_chunks_embedded(embedded).
+
+
+Table: queue_jobs
+
+
+Field
+	Type
+	Constraints
+	id
+	INTEGER
+	PK AUTOINCREMENT
+	kind
+	TEXT
+	NOT NULL, CHECK IN ('extract','embed','remove','rescan_folder')
+	file_path
+	TEXT
+	NOT NULL
+	file_id
+	INTEGER
+	NULL, FK → files(id) ON DELETE SET NULL
+	status
+	TEXT
+	NOT NULL DEFAULT 'ready', CHECK IN ('ready','claimed','done','failed')
+	attempts
+	INTEGER
+	NOT NULL DEFAULT 0
+	run_after
+	INTEGER
+	NOT NULL DEFAULT 0 (backoff gate)
+	claimed_by
+	TEXT
+	NULL (worker UUID)
+	last_error
+	TEXT
+	NULL
+	created_at / updated_at / deleted_at
+	INTEGER
+	as above
+	
+
+Indexes: idx_queue_ready(status, run_after), idx_queue_path(file_path). Claim is atomic: UPDATE queue_jobs SET status='claimed', claimed_by=?, updated_at=? WHERE id = (SELECT id FROM queue_jobs WHERE status='ready' AND run_after<=? AND deleted_at IS NULL ORDER BY id LIMIT 1) RETURNING *. Retry policy (queue, not SQL): max config.QueueMaxAttempts() = 3, backoff attempt² × 30 s via run_after; exhausted → failed, mirrored to files.status. Soft-delete exception: done jobs older than config.QueueDonePruneAfter() = 7 days are hard-deleted by the scheduler's daily prune.
+
+
+Table: settings
+
+
+Field
+	Type
+	Constraints
+	key
+	TEXT
+	PK
+	value
+	TEXT
+	NOT NULL (JSON-encoded)
+	created_at / updated_at / deleted_at
+	INTEGER
+	as above
+	
+
+Table: search_log — local-only, disabled by default (settings key search_logging_enabled=false)
+
+
+Field
+	Type
+	Constraints
+	id
+	INTEGER
+	PK AUTOINCREMENT
+	query
+	TEXT
+	NOT NULL
+	result_count
+	INTEGER
+	NOT NULL
+	duration_ms
+	INTEGER
+	NOT NULL
+	created_at / updated_at / deleted_at
+	INTEGER
+	as above
+	
+
+Table: schema_migrations
+
+
+Field
+	Type
+	Constraints
+	version
+	INTEGER
+	PK
+	applied_at
+	INTEGER
+	NOT NULL
+	
+
+Migration strategy. One baseline (0001Baseline.up.sql); future changes are new numbered pairs, embedded via embed.FS, applied forward-only at startup in per-migration transactions. No auto-sync; a version behind the binary's known set fails startup clearly.
+
+
+________________
+
+
+8. API Contract
+Transport: JSON-RPC 2.0 over Unix domain socket (configuration.SocketPath()), newline-delimited, 0600 permissions. Every request carries id, method, params.
+
+
+Response envelope (consistent, always; shaped via utils/responses.go). Errors carry both the JSON-RPC-style numeric code and the typed string code:
+
+
+{"jsonrpc":"2.0","id":1,"result":{"ok":true,"data":{...},"meta":{"durationMs":12}}}
+
+
+{"jsonrpc":"2.0","id":1,"error":{"code":1002,"errCode":"RECORD_NOT_FOUND","message":"folder does not exist","data":{"field":"path"}}}
+
+
+Error codes (typed strings from config/errors.go, numeric mapping in utils.CustomErrorCodeToRPCCode):
+
+
+errCode
+	numeric
+	Meaning
+	INTERNAL_SERVER_ERROR
+	1000
+	unexpected failure; panic recovery lands here
+	BAD_REQUEST
+	1001
+	validation / strict-decode failure
+	RECORD_NOT_FOUND
+	1002
+	folder/file/job not found
+	CONFLICT
+	1003
+	e.g. folder already watched
+	SERVICE_UNAVAILABLE
+	1004
+	index still opening
+	PAYLOAD_TOO_LARGE
+	1005
+	file too large / unsupported
+	REQUEST_TIMEOUT
+	1006
+	per-request timeout exceeded
+	
+
+JSON-RPC reserved codes (-32600…-32700) only for protocol-level failures.
+
+
+Method
+	Path (RPC method)
+	Auth?
+	Request params (schema)
+	Response data shape
+	errCodes
+	RPC
+	system.ping
+	socket perms
+	{}
+	{"pong":true,"version":string}
+	—
+	RPC
+	system.status
+	socket perms
+	{}
+	{filesIndexed:int, filesPending:int, filesFailed:int, folders:[{path,enabled,fileCount,lastScannedAt}], queueDepth:int, workers:int, uptimeSec:int, memMb:int}
+	—
+	RPC
+	system.shutdown
+	socket perms
+	{}
+	{"stopping":true}
+	—
+	RPC
+	index.addFolder
+	socket perms
+	{path:string(required,abs)}
+	{folderId:int, discovered:int}
+	BAD_REQUEST, RECORD_NOT_FOUND, CONFLICT
+	RPC
+	index.removeFolder
+	socket perms
+	{path:string}
+	{removedFiles:int}
+	BAD_REQUEST, RECORD_NOT_FOUND
+	RPC
+	index.listFolders
+	socket perms
+	{}
+	{folders:[...]}
+	—
+	RPC
+	index.rescan
+	socket perms
+	{path:string(optional; empty=all)}
+	{enqueued:int}
+	RECORD_NOT_FOUND
+	RPC
+	search.query
+	socket perms
+	{query:string(required,1..512), types:[string]?, folders:[string]?, after:int?(ms), before:int?(ms), limit:int(default 20,max 50), cursor:string?} — unknown fields rejected
+	{results:[{fileId,chunkId,path,filename,mimeType,score,snippetHtml,thumbnailPath,modifiedAt}], nextCursor:string?, total:int, degraded:{semantic:bool}}
+	BAD_REQUEST, SERVICE_UNAVAILABLE
+	RPC
+	files.get
+	socket perms
+	{fileId:int}
+	{file:{...}, chunks:[{seq,text}]}
+	BAD_REQUEST, RECORD_NOT_FOUND
+	RPC
+	files.reindex
+	socket perms
+	{fileId:int}
+	{enqueued:true}
+	RECORD_NOT_FOUND
+	RPC
+	files.list
+	socket perms
+	{folderId:int?, status:string?, limit:int(default 50,max 200), cursor:string?}
+	{files:[...], nextCursor:string?}
+	BAD_REQUEST
+	
+
+Pagination rule: every list-returning method uses opaque cursor pagination via customtypes.PaginationCursor, limits normalized by utils.ParseCursorLimitParams; nextCursor null when exhausted; offsets forbidden.
+
+
+CLI surface (thin RPC client, 1:1 with methods): hindsight status, hindsight index add <path>, hindsight index rm <path>, hindsight index rescan [path], hindsight search "<query>" [--type image|pdf|text] [--after 7d] [--limit N] [--json], hindsight file get <id>, hindsight service install|uninstall, hindsight version. Human output by default; --json prints the raw data object; errCode maps to distinct CLI exit codes.
+
+
+________________
+
+
+9. Environment & Config
+Precedence: defaults → TOML file (<data dir>/config.toml, optional) → environment variables (highest). config.Load() resolves all three; Validate() runs before any store opens and fails fast with one clear message per missing/invalid value.
+
+
+The getter pattern is absolute. os.Getenv outside internal/config is a review failure enforced by a lint test. Environment-derived values → Config methods; fixed constants → package functions in config/app.go.
+
+
+Constant getters and values: ChunkTokenCount() = 500, ChunkOverlapTokenCount() = 80, ReciprocalRankFusionConstant() = 60, SnippetMaxCharacterCount() = 240, ThumbnailMaxPixels() = 512, DebounceWindow() = 750 ms, QueueMaxAttempts() = 3, QueueDonePruneAfter() = 7 days, ShutdownDrainTimeout() = 10 s, QueryEmbeddingCacheSize() = 128, SearchResultLimitDefault() = 20, SearchResultLimitMax() = 50, ReconciliationInterval() = 6 h, GetSensitiveLogKeys() = ["query","snippet","text","path"].
+
+
+Variable
+	Type
+	Required
+	Default
+	Description
+	HINDSIGHT_DATA_DIR
+	string(path)
+	no
+	platform.DefaultDataDirectory()
+	Root for sqlite.db, bleve/, vectors/, thumbnails/, logs/, models/
+	HINDSIGHT_SOCKET_PATH
+	string(path)
+	no
+	platform.DefaultSocketPath()
+	Unix socket for RPC; created 0600
+	HINDSIGHT_LOG_LEVEL
+	string
+	no
+	info
+	debug/info/warn/error
+	HINDSIGHT_LOG_FORMAT
+	string
+	no
+	auto
+	json, console, or auto (console if TTY)
+	HINDSIGHT_WORKERS
+	int
+	no
+	max(1, NumCPU-1)
+	Extraction worker pool size
+	HINDSIGHT_OCR_ENGINE
+	string
+	no
+	auto
+	auto (vision on darwin, tesseract elsewhere), tesseract, none
+	HINDSIGHT_EMBEDDINGS
+	bool
+	no
+	true
+	false = BM25-only (degraded, functional)
+	HINDSIGHT_MODEL_PATH
+	string(path)
+	no
+	<data dir>/models/minilm-l6-v2.onnx
+	ONNX model location
+	HINDSIGHT_DISABLE_NETWORK
+	bool
+	no
+	false
+	true forbids even the model download
+	HINDSIGHT_MAX_FILE_MB
+	int
+	no
+	100
+	Larger files recorded partial, filename-only
+	HINDSIGHT_EXTRACT_TIMEOUT_S
+	int
+	no
+	60
+	Per-file extraction timeout
+	HINDSIGHT_SEARCH_TIMEOUT_MS
+	int
+	no
+	500
+	Hard ceiling on a search fan-out / per-request timeout
+	HINDSIGHT_THROTTLE_ON_BATTERY
+	bool
+	no
+	true
+	Drop to 1 worker on battery
+	
+
+Anything not listed that feels configurable is not configurable — it is a fixed constant behind a getter in config/app.go.
+
+
+________________
+
+
+10. Build Phases — Ordered by Dependency
+Phase
+	What gets built
+	Runnable milestone at end of phase
+	0 — Skeleton
+	Module, Makefile, config (all four files incl. CustomError + code getters), customTypes, domain, platform, utils/logger.go (context-scoped logging), migrations 0001, stores/sqliteStore (open/ping/migrate), utils/responses.go, transport/rpc (server+client+envelope+interceptor chain with ctx enrichment), handlers init + systemHandler (ping/version), both cmd/* (App pattern + signal-context main); tests/unit/{config,customTypes,domain}
+	hindsightd starts with graceful shutdown; hindsight status round-trips system.ping; every log line carries request_id; kill -TERM removes the socket cleanly.
+	1 — Core engine (text)
+	Remaining utils files (retry, generics, crypto, time), helpers, all repositories, stores/fullTextStore, pipeline/queue (claim/backoff/worker pool, job-scoped contexts), pipeline/extractors (registry + textExtractor), pipeline/scanner, all services (searchService BM25-only), remaining handlers (strict decode), full CLI verbs, scripts/*; tests/integration/{stores,repositories,services,transport,pipeline/queueResume_test.go}
+	Section 1 success criteria, verbatim. 5k text corpus indexed; hindsight search <100 ms p95 with highlights; kill‑9 crash-resume proven.
+	2 — Rich extraction
+	integrations/appleVision, tesseract, poppler (explicit build tags); extractors: ocrExtractor (OCRClient + no-client degradation), pdfExtractor, thumbnailGenerator, HEIC/WebP decode, per-file timeout + partial wiring; unit tests with faked OCRClient + platform-gated integration tests
+	Screenshots and PDFs searchable by contents; corrupt-PDF fixture lands failed, visible in hindsight status; one bad file never stalls the pool.
+	3 — Semantic search
+	utils/http.go; integrations/onnxRuntime, integrations/modelDownload (checksummed, honors NetworkDisabled); pipeline/embeddings; stores/vectorStore; embed job kind through the queue; fan-out + RRF + boosts + query-embedding LRU + degraded.semantic
+	hindsight search "wifi password picture" finds the router-sticker fixture with zero keyword overlap; HINDSIGHT_EMBEDDINGS=false still fully functional; fused p95 <100 ms.
+	4 — Live watching + scheduling
+	pipeline/watcher; scheduler (JobManager + reconciliationRescanJob + dailyQueuePruneJob); missing-file handling; battery throttle hook
+	Drop a screenshot into a watched folder → searchable within 5 s; delete → marked missing; suspend/resume → reconciliation heals missed events (integration test writes during daemon downtime).
+	5 — Hardening & release
+	service install (launchd/systemd user unit), goreleaser config, signed/notarized dmg + tarballs + Homebrew tap, README with demo GIF placeholder, network-isolation test, soak test (24 h churn, RSS <120 MB)
+	A stranger installs from a release artifact, runs hindsight service install && hindsight index add ~/Downloads, and searches — no repo checkout.
+	6 — Bonus (only after core fully works)
+	Tray app + global hotkey + palette webview, clipboard capture (opt-in), smart collections
+	The full happy-path GIF is recordable. Nothing in Phases 0–5 may depend on this phase.
+	
+
+________________
+
+
+11. File Generation Order
+Each step compiles (go build ./...) and its tests pass before the next begins. Tests are written in the same step as their subject, in the tests/ tree.
+
+
+Step
+	File(s)
+	Depends on
+	1
+	go.mod, Makefile, .goreleaser.yaml (stub), README.md (stub)
+	nothing
+	2
+	internal/config/app.go, errors.go, messages.go
+	1
+	3
+	internal/customTypes/init.go, paginationCursor.go, unixMilliseconds.go (+ tests/unit/customTypes)
+	2
+	4
+	internal/domain/init.go, file.go (+ tests/unit/domain)
+	2,3
+	5
+	internal/platform/defaultPaths.go, powerState.go
+	2
+	6
+	internal/config/envConfig.go (+ tests/unit/config)
+	2,5
+	7
+	internal/utils/logger.go, time.go, generics.go, crypto.go (+ tests/unit/utils)
+	2,3
+	8
+	migrations/0001Baseline.up.sql, .down.sql
+	2
+	9
+	internal/stores/sqliteStore/init.go, sqliteStore.go (+ tests/integration/stores)
+	6,8
+	10
+	internal/utils/responses.go; internal/transport/rpc/init.go, envelope.go
+	4,7
+	11
+	internal/transport/rpc/rpcServer.go, rpcClient.go (+ tests/integration/transport)
+	7,10
+	12
+	internal/handlers/init.go, systemHandler.go (ping/version)
+	10
+	13
+	cmd/hindsightd/app.go (App pattern, §5.4) + main.go (signal context)
+	6–12
+	14
+	cmd/hindsight/app.go + main.go; verbs status, version
+	11
+	—
+	Phase 0 checkpoint
+	1–14
+	15
+	internal/helpers/mimeClassifier.go, snippetBuilder.go (+ tests/unit/helpers)
+	4,7
+	16
+	internal/utils/retry.go (+ tests/unit/utils)
+	2
+	17
+	internal/repositories/init.go, fileRepository.go
+	4,9
+	18
+	internal/repositories/queueRepository.go, settingsRepository.go (+ tests/integration/repositories)
+	17
+	19
+	internal/stores/fullTextStore/init.go, fullTextStore.go (+ tests/integration/stores)
+	2,4
+	20
+	internal/pipeline/extractors/init.go, extractor.go, textExtractor.go (+ tests/unit/extractors, tests/testingData/corpusText)
+	4,15
+	21
+	internal/pipeline/queue/init.go, persistentQueue.go (+ tests/integration/pipeline/queueResume_test.go)
+	16,17,18,20
+	22
+	internal/pipeline/scanner/init.go, reconciliationScanner.go
+	7,15,17
+	23
+	internal/services/init.go, indexService.go
+	17,21,22
+	24
+	internal/services/searchService.go (BM25 path)
+	15,17,19
+	25
+	internal/services/fileService.go (+ tests/integration/services)
+	17,21
+	26
+	internal/handlers/indexHandler.go, searchHandler.go, filesHandler.go, extend systemHandler.go (status)
+	23,24,25
+	27
+	extend both app.go files: full wiring + full CLI verbs
+	26
+	28
+	scripts/generateCorpus.go, scripts/benchmarkSearch.go
+	27
+	—
+	Phase 1 checkpoint — Section 1 success criteria
+	15–28
+	29
+	internal/integrations/poppler/init.go, pdfToTextClient.go (+ tests/integration/integrations)
+	6
+	30
+	internal/integrations/appleVision/*, internal/integrations/tesseract/* (explicit //go:build) (+ platform-gated tests)
+	6
+	31
+	internal/pipeline/extractors/ocrExtractor.go, thumbnailGenerator.go (+ faked-client tests, corpusImages)
+	20,30
+	32
+	internal/pipeline/extractors/pdfExtractor.go (+ tests, corpusPdf)
+	29,31
+	—
+	Phase 2 checkpoint
+	29–32
+	33
+	internal/pipeline/embeddings/init.go, embedder.go, textChunker.go, noopEmbedder.go (+ chunker tests)
+	4,17
+	34
+	internal/utils/http.go; internal/integrations/modelDownload/init.go, modelDownloader.go (+ checksum test)
+	6,7
+	35
+	internal/integrations/onnxRuntime/init.go, embeddingSession.go (//go:build cgo)
+	6,34
+	36
+	internal/pipeline/embeddings/onnxEmbedder.go (adapter)
+	33,35
+	37
+	internal/stores/vectorStore/init.go, vectorStore.go (+ test)
+	2
+	38
+	extend searchService.go: fan-out, RRF, boosts, degraded flag
+	24,33,37
+	—
+	Phase 3 checkpoint
+	33–38
+	39
+	internal/pipeline/watcher/init.go, fileSystemWatcher.go (+ debounce tests)
+	17,21
+	40
+	internal/scheduler/init.go, reconciliationRescan.go, dailyQueuePrune.go (+ tests/unit/scheduler); missing-file flow integration test
+	23,39
+	—
+	Phase 4 checkpoint
+	39–40
+	41
+	service install command, launchd/systemd templates, finalize .goreleaser.yaml, network-isolation test, soak script
+	all prior
+	—
+	Phase 5 checkpoint — release artifacts
+	41
+	
+
+________________
+
+
+12. Agent Rules — Hard Constraints
+1. Return complete files — never // ... rest of code, never // TODO, never stubbed bodies. NoopEmbedder and the OCR no-client degradation path are real, working implementations.
+2. Every step compiles with zero errors (go build ./...), passes go vet ./... and its own tests before the next step. gofmt formatting; import grouping stdlib / external / internal.
+3. Follow Section 3 on every identifier, file, and directory — camelCase files and multiword directories, all-lowercase package clauses, init.go for types+constructors only (never func init()), descriptive names, no non-standard abbreviations, -er interfaces in consuming packages, typed string enums in domain.
+4. Test placement and naming — all tests under tests/unit or tests/integration, mirroring package names, camelCase base + mandatory _test.go suffix. Unit = fast, dependency-free, black-box through exported APIs; integration = real SQLite/Bleve/exec/CGO, //go:build-gated where needed. The kill‑9 queue-resume test and the network-isolation test are mandatory.
+5. No magic values — every meaningful literal is reachable only through a config getter per Section 9's closed lists; error codes only through config.GetErrCode*() getters; user-facing strings only from config/messages.go. Domain enum values are the sole exception.
+6. Error handling discipline — repositories return sentinel-wrapped errors (%w + config.ErrRecordNotFound); services wrap with operation context; handlers translate to *config.CustomError exclusively via utils.LogAndReturnCustomError; transport maps CustomErrorCode to numeric codes via utils.CustomErrorCodeToRPCCode. No layer skips a step; no error is logged twice.
+7. Logging discipline — all emission through utils context-scoped functions (LogInfo, LogError, LogErrorWithStacktrace, LogInfoWithTimeTaken); every request and queue job gets a request_id injected at its boundary; search queries, snippets, extracted text, and file paths appear at info level only through LogWithMasking; LogInfoWithoutCtx only in bootstrap.
+8. Strict param decoding — every handler decodes params with utils.DecodeParams (unknown fields rejected) before validation.
+9. No business logic in handlers, repositories, or integrations — handlers decode/validate/translate; repositories execute SQL and map rows; integrations wrap exactly one foreign boundary each. Product decisions live in services or pipeline policy.
+10. No schema auto-sync ever — migrations only; startup fails on version mismatch.
+11. Soft delete on every table — every read filters deleted_at IS NULL; hard deletes forbidden except the documented queue_jobs prune (scheduled job, executed via indexService).
+12. Context and cancellation — context.Context first parameter on all I/O paths; every goroutine owned by a Start(ctx)/errgroup lifecycle and provably exits on cancel (tests assert goroutine counts before/after).
+13. Entry-point discipline — each cmd/ directory contains exactly main.go (config load + signal context + App start) and app.go (App struct, ordered init*/load* methods per §5.3, Start(ctx) with connectivity checks, deferred stops, serve-error channel + ctx.Done() select per §5.4). Wiring anywhere else is a review failure. panic is permitted nowhere outside these two files' initialization paths; the RPC server recovers per-request panics into INTERNAL_SERVER_ERROR.
+14. No new dependencies beyond Section 2's pinned list without explicit human instruction. HTTP execution exists only in internal/integrations/modelDownload; utils/http.go builds requests and decodes responses but never dials or executes — both enforced by the network-isolation test.
+15. Foreign-boundary isolation — all CGO, exec, and network code only inside internal/integrations/*, every platform/CGO-gated file beginning with an explicit //go:build directive; pipeline consumes integrations only through interfaces the pipeline defines; CGO_ENABLED=0 go build ./... must always succeed and produce a functional BM25 + filename-indexing binary.
+16. utils and helpers purity — utils: generic, domain-agnostic (logger construction and ctx accessors are the sole infrastructure exception). helpers: domain-aware, service-agnostic, pure, multi-consumer. Neither contains business decisions; single-consumer functions live with their consumer.
+17. Scheduling discipline — every periodic trigger lives only in internal/scheduler, one job method per file, registered in StartJobs, halted by StopJobs; jittered starts, skip-if-still-running guards, per-run timeout and request-ID context.
+18. Privacy invariants are load-bearing — no telemetry, no analytics, no crash reporting, no network calls at runtime; socket 0600, data dir 0700; search_log writes only when explicitly enabled; sensitive-key masking on by default in logs. Violating any of these is a failed build regardless of tests passing.
+19. When this document is ambiguous (it should not be), choose the option that is simpler, more local, and more private — and record the choice in DECISIONS.md at repo root rather than asking.
+
+
+________________
+
+
+
+
+End of the HINDSIGHT Architecture & Implementation Document (revision 5). Companion product context (user flows, launch plan, risks) lives in HINDSIGHT-product-and-technical-doc.md; this document is the build authority wherever the two overlap.

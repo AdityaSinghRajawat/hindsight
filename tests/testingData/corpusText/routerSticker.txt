@@ -1,0 +1,4 @@
+Photo transcription of the router sticker taped under the shelf.
+Network: HomeNet_5G
+Pass: correct-horse-battery-staple
+The WPA2-PSK wifi password is printed on the underside of the router.
